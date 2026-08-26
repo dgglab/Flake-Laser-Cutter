@@ -1,0 +1,26 @@
+__pycache__/
+*.py[cod]
+
+# Virtual environments
+.venv/
+venv/
+
+# Run logs, saved waypoints and saved views. The app creates this folder itself.
+run_data/
+
+# Editor settings
+.vscode/
+.idea/
+
+# Personal Claude Code settings. .claude/settings.json is shared and committed.
+.claude/settings.local.json
+
+# Internal docs, not published
+CLAUDE.md
+HANDOFF.md
+
+# Speed-analysis dataset and figures, wherever the folder is moved to
+AI_speed_analysis/
+
+# Lab-only probe scripts
+calibration_of_device/

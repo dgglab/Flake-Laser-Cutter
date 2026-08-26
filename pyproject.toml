@@ -1,0 +1,18 @@
+[project]
+name = "flake-cutter"
+version = "1.0.0"
+description = "Cuts patterns into 2D-material flakes with a WITec Raman microscope"
+readme = "README.md"
+requires-python = ">=3.10"
+dependencies = [
+    "numpy",
+    "matplotlib",
+    "shapely",
+    "pillow",
+]
+
+# WITecSDK and pywin32 are not listed: the lab machine's conda env supplies them,
+# and PyPI's witecsdk is 1.5.4 while the instrument needs 2.0.0.
+
+[tool.uv]
+package = false

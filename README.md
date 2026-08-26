@@ -12,7 +12,18 @@ It talks directly to WITec Control, the software that runs a WITec confocal Rama
 
 ## You can try it without the microscope
 
-The instrument is only needed for the cut itself. Drawing, planning, the preview, saving and loading paths all work anywhere. The only prerequisite is [uv](https://docs.astral.sh/uv/getting-started/installation/), which fetches the right Python and installs the pinned dependencies for you:
+The instrument is only needed for the cut itself. Drawing, planning, the preview, saving and loading paths all work anywhere.
+
+**Without uv:** Install the four dependencies yourself and run the entry point directly:
+
+```bash
+pip install numpy matplotlib shapely pillow
+python run.py
+```
+
+You get whatever versions pip resolves rather than the tested versions pinned in the lockfile below.
+
+**With uv:** This ensures the tested versions are used. The prerequisite is [uv](https://docs.astral.sh/uv/getting-started/installation/), which fetches the right Python and installs the pinned dependencies for you:
 
 ```bash
 uv sync
@@ -107,7 +118,9 @@ Spot size against laser power, measured:
 
 Expect roughly 1 µm of offset between what you draw and what you get. The stage can drift.
 
-## ! - How to improve a cut
+---
+
+## How to improve a cut
 
 The first pass might not be perfect due to hardware limitations. Play around with the parameters and repeat a cut multiple times. My first recommendation would be to **use vertical fill lines on the second pass,** this should cut away most uncut residue.
 

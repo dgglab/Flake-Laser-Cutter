@@ -64,13 +64,17 @@ The instrument gives you two ways to move the stage with the laser on. Each is g
 
 ---
 
-## Three ways to define a shape
+## Four ways to define a cut
 
 **Rectangle.** Either a spiral that clears a rectangle, or a spiral that cuts a kerf around a rectangle you want to keep. An axis-aligned rectangle is all horizontal and vertical moves, so it runs entirely in fast mode and needs no line scans at all. Use "cut in reverse order" for inward spiral.
 
 **Free shape.** Click the corners of the area to remove, and optionally an area to keep. Hold Shift for an exactly straight edge, press Enter to close the shape, then press *Plan the cut*. Rotating a rectangle off a multiple of 90° hands it to this same planner, since a rotated spiral would need diagonal fast moves.
 
 **Import waypoints.** Take a path from a file instead of drawing one. Any text containing waypoints will do, including a run log from an earlier cut.
+
+**Define waypoints.** Type the path in point by point: an X and a Y for each point, and how the laser gets there. *fast* is a stage move with the laser on, *slow* a line scan, *off* a laser-off move at the travel speed. The path is drawn as you type, and a saved file brings the table back when it is imported.
+
+Microscope and pasted images can be flipped horizontally or vertically in the layer panel, for a picture taken in a mirrored orientation.
 
 ---
 
@@ -131,7 +135,7 @@ The first pass might not be perfect due to hardware limitations. Play around wit
 | File                   | What it does                                                               |
 | ---------------------- | -------------------------------------------------------------------------- |
 | `run.py`               | Entry point, and the values the parameter boxes start with.                |
-| `gui_app.py`           | The window: preview, layers, drawing, step-through, import, run log.       |
+| `gui_app.py`           | The window: preview, layers, drawing, typed points, import, run log.       |
 | `gui_widgets.py`       | Small reusable tkinter pieces.                                             |
 | `plan_types.py`        | The waypoint type, its validation, and the conversion both planners share. |
 | `path_rectangle.py`    | Rectangle spirals. Hands rotated rectangles to the free planner.           |

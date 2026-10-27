@@ -5,8 +5,10 @@ the hardware executes -- so the preview cannot disagree with the cut.
 """
 
 import datetime
+import math
 import os
 import queue
+import re
 import tempfile
 import threading
 import time
@@ -27,8 +29,9 @@ from matplotlib.ticker import MaxNLocator
 import matplotlib.patches as mpatches
 
 from geometry import Point, _rect_from_centre, _rotate_points
-from plan_types import (SAFE, Mode, WorkMode, PlanResult, parse_waypoints,
-                        plan_from_waypoints, reverse_plan, translate_plan)
+from plan_types import (FAST, SAFE, Mode, WorkMode, PlanResult, Waypoint,
+                        parse_waypoints, plan_from_waypoints, reverse_plan,
+                        translate_plan)
 from design_file import read_design, write_design, write_outline
 from path_rectangle import build_plan_rectangle, rect_regions, is_axis_aligned
 from path_free import build_plan_free, leftover_um2, SHAPELY_AVAILABLE
@@ -36,7 +39,7 @@ import hardware
 import image_acquisition
 from image_acquisition import get_coord_image_sync
 from gui_widgets import (ToolTip, PlaceholderEntry, HoldToRepeat, ScrollPanel,
-                         format_trimmed_number)
+                         PointTable, format_trimmed_number)
 
 APP_TITLE = "Flake Cutter"
 PROJECT_URL = "https://github.com/dgglab/Flake-Laser-Cutter"
@@ -78,6 +81,23 @@ AXES_RECT = dict(left=0.06, right=0.98, bottom=0.07, top=0.97)
 # sample has to be assumed.
 PASTED_IMAGE_WIDTH_UM = 110.0
 
+# Longest side, in pixels, that an image layer is drawn at. Every redraw
+# resamples every pixel, so a full-resolution screenshot would make each slider
+# step lag; 2048 px across a 110 um field is still finer than the spot.
+IMAGE_DISPLAY_MAX_PX = 2048
+
+# How a typed point is reached in "Define waypoints": the word in the table and
+# the (laser_on, cut_type) it stands for.
+POINT_MOVES = {"fast": (True, FAST), "slow": (True, SAFE), "off": (False, FAST)}
+POINTS_HELP = (
+    "Type into the empty last row to add a point. Select cells as in a spreadsheet "
+    "and press Delete to clear them; a row left with no X or Y disappears. Press on "
+    "fast, slow or off and drag to set many rows at once. Ctrl+V pastes columns "
+    "copied from a spreadsheet.\n\n"
+    "fast: laser on, plain stage move at the cut speed, along X or Y only.\n"
+    "slow: laser on, WITec line scan, at any angle; about 9 s each.\n"
+    "off: laser off, stage move at the travel speed.")
+
 # ttk.Scale clamps its variable to this range, so the lower bound has to be
 # small enough to undo a badly oversized image.
 LAYER_SCALE_RANGE = (0.01, 5.0)
@@ -95,7 +115,7 @@ INSTRUCTIONS_STEPS = (
     "2.  Use \"Get microscope image\" (right-hand panel).\n"
     "3.  If needed, paste extra images with Ctrl+V, then change their size and opacity in\n"
     "      the right-hand panel.\n"
-    "4.  Use the left panel to define a rectangle, or to draw a free shape.\n"
+    "4.  Use the left panel to define a rectangle, draw a free shape, or type in waypoints.\n"
     "5.  Free shape: choose remove or keep, click each point of the shape, hold Shift for a\n"
     "      straight edge, press Enter to close. An area to keep is optional.\n"
     "6.  Free shape: press \"Plan the cut\" again after changing the spot size, overlap,\n"
@@ -136,10 +156,21 @@ class LayerState:
     base_rotation: float = 0.0
     x_offset: float = 0.0
     y_offset: float = 0.0
+    # Mirrored in the image's own frame, before the rotation.
+    flip_x: bool = False
+    flip_y: bool = False
     is_image: bool = False
     img_data: Optional[np.ndarray] = None
     img_w: float = 0.0
     img_h: float = 0.0
+
+
+def _display_pixels(image) -> np.ndarray:
+    """RGBA pixels to draw, shrunk to IMAGE_DISPLAY_MAX_PX on the long side."""
+    image = image.convert("RGBA")
+    if max(image.size) > IMAGE_DISPLAY_MAX_PX:
+        image.thumbnail((IMAGE_DISPLAY_MAX_PX, IMAGE_DISPLAY_MAX_PX))
+    return np.asarray(image)
 
 
 class RunWorker(threading.Thread):
@@ -175,7 +206,7 @@ class RunWorker(threading.Thread):
             )
             self._q.put(("timing", events, missed, self._abort))
         except Exception as e:
-            self._q.put(("log", f"The run failed — {e}"))
+            self._q.put(("failed", f"The run failed — {e}"))
         finally:
             self._q.put(("done",))
 
@@ -242,6 +273,11 @@ class FlakeCutterApp:
         self._poly_closed = {"safe": False, "remove": False}
         self._free_plan_dirty = True
 
+        # What the last read of the "Define waypoints" table found: the rows
+        # left half-filled, and the points used, numbered as in the table.
+        self._defined_incomplete: List[int] = []
+        self._defined_points: List[Tuple[int, float, float]] = []
+
         # timeline_index counts waypoint-to-waypoint segments already drawn:
         # 0 draws nothing, the full count draws the whole path.
         self.timeline_index = 0
@@ -249,6 +285,8 @@ class FlakeCutterApp:
         self._hold_prev = HoldToRepeat(self.root, self._timeline_prev)
 
         self._updating_layer_controls = False
+        # Redraws asked for while one is already waiting; see _when_idle.
+        self._idle_jobs = set()
         # Microscope images are added as they are fetched, each one under the
         # cut path and the field of view but over the one before it.
         self.layers: Dict[str, LayerState] = {
@@ -367,18 +405,23 @@ class FlakeCutterApp:
 
         frame_mode = ttk.Frame(self.left)
         frame_mode.grid(row=1, column=0, sticky="ew")
-        for col in range(3):
+        for col in range(2):
             frame_mode.columnconfigure(col, weight=1)
         self.btn_rect_mode = ttk.Button(frame_mode, text="✓ Rectangle", command=lambda: self._set_workmode(WorkMode.RECTANGLE))
         self.btn_free_mode = ttk.Button(frame_mode, text="Free shape", command=lambda: self._set_workmode(WorkMode.FREE_FEATURE))
         self.btn_import_wp = ttk.Button(frame_mode, text="Import waypoints", command=self._import_waypoints)
-        self.btn_rect_mode.grid(row=0, column=0, sticky="ew", padx=(0, 2), pady=2)
-        self.btn_free_mode.grid(row=0, column=1, sticky="ew", padx=2, pady=2)
-        self.btn_import_wp.grid(row=0, column=2, sticky="ew", padx=(2, 0), pady=2)
+        self.btn_define_wp = ttk.Button(frame_mode, text="Define waypoints", command=lambda: self._set_workmode(WorkMode.DEFINED))
+        for i, btn in enumerate((self.btn_rect_mode, self.btn_free_mode,
+                                 self.btn_import_wp, self.btn_define_wp)):
+            btn.grid(row=i // 2, column=i % 2, sticky="ew",
+                     padx=(0, 2) if i % 2 == 0 else (2, 0), pady=2)
         ToolTip(self.btn_import_wp,
                 "Cut a path from a file instead of drawing one: a saved waypoint "
                 "file, a run log, or any text with waypoints in it. The "
                 "coordinates are taken as they are, in displayed µm.")
+        ToolTip(self.btn_define_wp,
+                "Type the path in point by point: an X and a Y for each point, and "
+                "whether the laser moves there fast, slow or off.")
 
         self.frame_rect_geom = ttk.Frame(self.left)
         self.frame_rect_geom.grid(row=2, column=0, sticky="ew")
@@ -429,6 +472,19 @@ class FlakeCutterApp:
         self.btn_plan_free = ttk.Button(self.frame_free_controls, text="Plan the cut", command=self._plan_free_cut)
         self.btn_plan_free.grid(row=3, column=0, columnspan=3, sticky="ew", pady=(6, 2))
 
+        # Shares row 4 with the free-shape controls; only one of the two is shown.
+        self.frame_defined = ttk.Frame(self.left)
+        self.frame_defined.grid(row=4, column=0, sticky="ew")
+        ttk.Label(self.frame_defined,
+                  text="One row per point, in µm. The first point is where the cut "
+                       "starts, and it is reached with the laser off.",
+                  foreground="gray", wraplength=396).grid(row=0, column=0, sticky="w")
+        self.point_table = PointTable(self.frame_defined, on_change=self._on_points_changed,
+                                      font=FONT_MAIN)
+        self.point_table.canvas.grid(row=1, column=0, sticky="w", pady=(4, 4))
+        ttk.Label(self.frame_defined, text=POINTS_HELP, foreground="gray", justify="left",
+                  wraplength=396).grid(row=2, column=0, sticky="w")
+
         self.frame_timeline = ttk.Frame(self.left)
         self.frame_timeline.grid(row=5, column=0, sticky="ew")
         self.frame_timeline.columnconfigure(0, weight=1)
@@ -474,15 +530,18 @@ class FlakeCutterApp:
         ttk.Label(self.frame_laser, text="Laser and motion", style="Section.TLabel").grid(row=0, column=0, columnspan=3, sticky="w", pady=(4, 2))
         self._add_entry(self.frame_laser, "cut_speed", "Cut speed (µm/s)", 1)
         self._add_entry(self.frame_laser, "travel_speed", "Travel speed (µm/s)", 2)
-        self._add_entry(self.frame_laser, "beam_size", "Spot size (µm)", 3)
-        self._add_entry(self.frame_laser, "overlap", "Overlap (µm)", 4,
-                        "Spot size minus overlap is the step between cut lines, so the "
-                        "lines overlap by this much. At most 90% of the spot size.")
-        self._add_entry(self.frame_laser, "beam_margin_um", "Extra clearance (µm)", 5,
-                        "Extra room beyond the half-spot clearance, for ablation that reaches "
-                        "past the spot itself. The larger this is, the further every cut stays "
-                        "from material you are keeping. Negative cuts into it instead, by as "
-                        "much as you ask for.")
+        spot = self._add_entry(self.frame_laser, "beam_size", "Spot size (µm)", 3)
+        overlap = self._add_entry(self.frame_laser, "overlap", "Overlap (µm)", 4,
+                                  "Spot size minus overlap is the step between cut lines, so the "
+                                  "lines overlap by this much. At most 90% of the spot size.")
+        margin = self._add_entry(self.frame_laser, "beam_margin_um", "Extra clearance (µm)", 5,
+                                 "Extra room beyond the half-spot clearance, for ablation that reaches "
+                                 "past the spot itself. The larger this is, the further every cut stays "
+                                 "from material you are keeping. Negative cuts into it instead, by as "
+                                 "much as you ask for.")
+        # Only a planned shape reads these three; a typed or imported path is cut
+        # exactly as it stands.
+        self._shape_rows = (spot, overlap, margin)
         self._add_entry(self.frame_laser, "delta_x", "Laser offset X (µm)", 6,
                         "Added to every X coordinate sent to the stage. If the burn mark lands "
                         "1 µm to the right of the crosshair, set this to -1.")
@@ -513,8 +572,6 @@ class FlakeCutterApp:
                 "Fill lines run side to side unless this is ticked, when they run up and "
                 "down. Diagonal fill is not offered, because a diagonal fast move is not "
                 "accurate.")
-        self._add_entry(self.frame_fill, "linescan_points", "Points per line scan", 2)
-        self._add_entry(self.frame_fill, "linescan_integration_time", "Time per point (s)", 3)
         self._add_entry(self.frame_fill, "safe_layers_outer", "Line scans on remove edge", 4,
                         "Line-scan passes just inside the edge of the area being removed, each "
                         "one line deeper than the last. 0 means the fast fill runs right up to "
@@ -531,8 +588,16 @@ class FlakeCutterApp:
                         "line scans touch, or a negative value to let the fill cut into that "
                         "shape.")
 
+        self.frame_linescan = ttk.Frame(self.left)
+        self.frame_linescan.grid(row=8, column=0, sticky="ew")
+        self.frame_linescan.columnconfigure(1, weight=1)
+        ttk.Label(self.frame_linescan, text="Line-scan timing", style="Section.TLabel").grid(
+            row=0, column=0, columnspan=3, sticky="w", pady=(4, 2))
+        self._add_entry(self.frame_linescan, "linescan_points", "Points per line scan", 1)
+        self._add_entry(self.frame_linescan, "linescan_integration_time", "Time per point (s)", 2)
+
         action_grid = ttk.Frame(self.left)
-        action_grid.grid(row=8, column=0, sticky="ew", pady=(8, 2))
+        action_grid.grid(row=9, column=0, sticky="ew", pady=(8, 2))
         self.run_btn = ttk.Button(action_grid, text="Run on hardware", command=self._on_run)
         self.stop_btn = ttk.Button(action_grid, text="Stop", command=self._on_stop, style="Danger.TButton", state="disabled")
         self.quit_btn = ttk.Button(action_grid, text="Quit", command=self.root.destroy)
@@ -544,7 +609,7 @@ class FlakeCutterApp:
         action_grid.columnconfigure(1, weight=1)
 
         save_row = ttk.Frame(self.left)
-        save_row.grid(row=9, column=0, sticky="ew", pady=(2, 0))
+        save_row.grid(row=10, column=0, sticky="ew", pady=(2, 0))
         save_row.columnconfigure(1, weight=1)
         self.chk_save_run = ttk.Checkbutton(
             save_row, text="Save run data", variable=self.save_run_var,
@@ -558,11 +623,11 @@ class FlakeCutterApp:
         self._refresh_run_name_state()
 
         self.progress = ttk.Progressbar(self.left, orient="horizontal", mode="determinate")
-        self.progress.grid(row=10, column=0, sticky="ew", pady=(6, 2))
+        self.progress.grid(row=11, column=0, sticky="ew", pady=(6, 2))
         self.progress.grid_remove()
 
         self.status_lbl = ttk.Label(self.left, textvariable=self.status_var, wraplength=396)
-        self.status_lbl.grid(row=11, column=0, sticky="w", pady=(2, 0))
+        self.status_lbl.grid(row=12, column=0, sticky="w", pady=(2, 0))
         self.left.columnconfigure(0, weight=1)
 
         self._refresh_mode_labels()
@@ -609,8 +674,8 @@ class FlakeCutterApp:
         them."""
         if self.work_mode == WorkMode.RECTANGLE:
             return rect_regions(p, self.current_mode)
-        if self.work_mode == WorkMode.IMPORTED:
-            return [], []      # a file carries the path, not the shape it came from
+        if self.work_mode in (WorkMode.IMPORTED, WorkMode.DEFINED):
+            return [], []      # the path is all there is; no shape stands behind it
         return (self.safe_poly_pts if self._poly_closed["safe"] else [],
                 self.remove_poly_pts)
 
@@ -749,6 +814,8 @@ class FlakeCutterApp:
         restored = self._apply_design(read_design(text))
         if restored is None:
             self.work_mode = WorkMode.IMPORTED
+        elif restored == WorkMode.DEFINED:
+            self._set_point_rows(waypoints)
         self._imported_from = path
         self._set_plan(plan)
         # An imported path was not planned here, so there is nothing to watch
@@ -764,31 +831,45 @@ class FlakeCutterApp:
                          f"remove, {len(self.safe_poly_pts)} to keep)")
         elif restored == WorkMode.RECTANGLE:
             came_with = "the rectangle and its settings"
+        elif restored == WorkMode.DEFINED:
+            came_with = "the table of typed points"
         else:
             came_with = "no shape, so the path is all there is"
         self._set_status(f"Imported {len(waypoints)} waypoints and {came_with} "
                          f"from {os.path.basename(path)}.")
 
     def _set_workmode(self, workmode: WorkMode):
+        # A plan belongs to the mode that made it. Carried into another, the
+        # preview and the run would show and cut a path that mode never drew.
+        if workmode != self.work_mode:
+            self.plan = None
         self.work_mode = workmode
         self._imported_from = None
         self.timeline_index = 0
         self._refresh_workmode_ui()
         self.update_preview()
+        if workmode == WorkMode.DEFINED:
+            self.point_table.focus()
 
     def _refresh_workmode_ui(self):
         rect = self.work_mode == WorkMode.RECTANGLE
         free = self.work_mode == WorkMode.FREE_FEATURE
+        defined = self.work_mode == WorkMode.DEFINED
         self.btn_rect_mode.configure(text="✓ Rectangle" if rect else "Rectangle")
         self.btn_free_mode.configure(text="✓ Free shape" if free else "Free shape")
         self.btn_import_wp.configure(
             text="✓ Imported" if self.work_mode == WorkMode.IMPORTED
             else "Import waypoints")
+        self.btn_define_wp.configure(text="✓ Define waypoints" if defined else "Define waypoints")
 
-        # An imported path has no parameters behind it, so neither panel applies.
+        # An imported or typed path has no shape behind it, so no shape panel
+        # applies, and neither do the settings that only shape the plan.
         self.frame_rect_geom.grid() if rect else self.frame_rect_geom.grid_remove()
         self.frame_cut_strategy.grid() if rect else self.frame_cut_strategy.grid_remove()
         self.frame_free_controls.grid() if free else self.frame_free_controls.grid_remove()
+        self.frame_defined.grid() if defined else self.frame_defined.grid_remove()
+        for widget in (w for row in self._shape_rows for w in row):
+            widget.grid() if rect or free else widget.grid_remove()
 
         if free:
             self._set_status(SHAPELY_MISSING if not SHAPELY_AVAILABLE
@@ -816,20 +897,82 @@ class FlakeCutterApp:
             self.ent_kerf.grid()
 
     def _refresh_fill_options(self):
-        """Nothing in the fill section reaches an axis-aligned rectangle: it is
-        cut as a spiral, which reads none of these and never runs a line scan. The
-        section is hidden there rather than left sitting doing nothing."""
-        if self.work_mode == WorkMode.IMPORTED:
-            applies = False
+        """Show the fill and line-scan settings only where they reach the cut. An
+        axis-aligned rectangle is a spiral of plain stage moves, which reads none
+        of them. A typed or imported path has no fill to plan, but any line scans
+        in it still need their timing."""
+        if self.work_mode == WorkMode.DEFINED:
+            fill = False
+            scans = any(move == "slow" for n, _x, _y, move in self.point_table.rows() if n > 1)
+        elif self.work_mode == WorkMode.IMPORTED:
+            fill = False
+            scans = self.plan is not None and self.plan.safe_segments > 0
         elif self.work_mode == WorkMode.FREE_FEATURE:
-            applies = True
+            fill = scans = True
         else:
             try:
-                applies = not is_axis_aligned(
+                fill = scans = not is_axis_aligned(
                     self.entries["rotation_deg"].get_value_or_default(float))
             except ValueError:
-                applies = False
-        self.frame_fill.grid() if applies else self.frame_fill.grid_remove()
+                fill = scans = False
+        self.frame_fill.grid() if fill else self.frame_fill.grid_remove()
+        self.frame_linescan.grid() if scans else self.frame_linescan.grid_remove()
+
+    # ---------- typed waypoints ----------
+    def _set_point_rows(self, waypoints: List[Waypoint]):
+        """Fill the table with these waypoints, each move read back from its laser
+        state and cut type."""
+        self.point_table.set_rows([
+            (format_trimmed_number(x, 6), format_trimmed_number(y, 6),
+             "slow" if cut_type == SAFE else "fast" if laser_on else "off")
+            for x, y, laser_on, cut_type in waypoints])
+
+    def _on_points_changed(self):
+        if self.work_mode == WorkMode.DEFINED:
+            self._when_idle("preview", self.update_preview)
+
+    def _defined_plan(self) -> Optional[PlanResult]:
+        """The table as a plan, or None until it holds two points. A row with
+        only one coordinate is remembered in _defined_incomplete, so the cut
+        cannot be fired with a point silently left out of it."""
+        waypoints: List[Waypoint] = []
+        used: List[int] = []
+        self._defined_incomplete = []
+        for n, xs, ys, move in self.point_table.rows():
+            if not xs or not ys:
+                self._defined_incomplete.append(n)
+                continue
+            try:
+                x, y = float(xs), float(ys)
+            except ValueError:
+                raise ValueError(f"Point {n} needs a number in both X and Y.") from None
+            laser_on, cut_type = POINT_MOVES[move] if waypoints else (False, FAST)
+            waypoints.append((x, y, laser_on, cut_type))
+            used.append(n)
+        self._defined_points = [(n, wp[0], wp[1]) for n, wp in zip(used, waypoints)]
+        if len(waypoints) < 2:
+            return None
+        try:
+            return plan_from_waypoints(waypoints)
+        except ValueError as e:
+            # Name the point as the table numbers it, and the fix as the table
+            # words it.
+            msg = re.sub(r"Waypoint (\d+)", lambda m: f"Point {used[int(m.group(1))]}", str(e))
+            raise ValueError(msg.replace("a diagonal cut has to use the line scan",
+                                         "set it to slow to cut at an angle")) from None
+
+    def _defined_status(self) -> str:
+        if self.plan is None:
+            text = "Type at least two points."
+        else:
+            text = f"{len(self._defined_points)} points. " + self._plan_summary(self.plan)
+        if self._defined_incomplete:
+            rows = ", ".join(map(str, self._defined_incomplete))
+            which = (f"Point {rows} is" if len(self._defined_incomplete) == 1
+                     else f"Points {rows} are")
+            text += (f"  ⚠ {which} missing a coordinate and left out. The cut will not "
+                     f"run until each is filled in or deleted.")
+        return text
 
     # ---------- free draw ----------
     def _poly_pts(self, target: str) -> List[Point]:
@@ -952,8 +1095,8 @@ class FlakeCutterApp:
     def _move_path(self, dx: float, dy: float):
         """Drag the cut to a new place on the sample.
 
-        A rectangle is defined by its centre parameters, so those move and the
-        preview re-plans from them. A free shape is defined by the points that
+        A rectangle is defined by its centre parameters, and typed waypoints by
+        their table, so those move and the preview re-plans from them. A free shape is defined by the points that
         were clicked and an imported path by its file, so the drawn corners and
         the waypoints are shifted together. A rigid shift keeps every segment the
         same length and still axis-aligned, so the plan stays the plan for the
@@ -966,6 +1109,10 @@ class FlakeCutterApp:
                 moved = ent.get_value_or_default(float) + d
                 ent._hide_placeholder()
                 ent.var.set(f"{moved:.2f}")
+            return
+        if self.work_mode == WorkMode.DEFINED:
+            # The table is the path, so the table moves and the plan follows it.
+            self.point_table.shift(dx, dy)
             return
 
         for pts in (self.remove_poly_pts, self.safe_poly_pts):
@@ -1062,12 +1209,15 @@ class FlakeCutterApp:
         box never has to be resized inside the figure."""
         w, h = xlim[1] - xlim[0], ylim[1] - ylim[0]
         if min(w, h) >= VIEW_SPAN_LIMITS[0] and max(w, h) <= VIEW_SPAN_LIMITS[1]:
+            # Everything on the plot is in data coordinates, so a pan or a zoom
+            # only moves the limits; nothing has to be drawn again.
             self.view_xlim, self.view_ylim = tuple(xlim), tuple(ylim)
-            self._redraw_only()
+            self.ax.set_xlim(*self.view_xlim)
+            self.ax.set_ylim(*self.view_ylim)
+            self.plot_canvas.draw_idle()
 
     def _reset_view(self):
-        self.view_xlim, self.view_ylim = self.AXIS_XLIM, self.AXIS_YLIM
-        self._redraw_only()
+        self._set_view(self.AXIS_XLIM, self.AXIS_YLIM)
 
     def _centre_view_on(self, pt: Point):
         """Keep the current zoom, move the window onto `pt`. Used when a fetched
@@ -1086,7 +1236,20 @@ class FlakeCutterApp:
         not hang from the last place the mouse happened to be."""
         if self._cursor_pt is not None:
             self._cursor_pt = None
-            self._redraw_only()
+            self._when_idle("redraw", self._redraw_only)
+
+    def _when_idle(self, job: str, fn):
+        """Run `fn` once Tk has worked through the events already queued, however
+        often it is asked for before then. A drag or a slider sends dozens of
+        events a second; this redraws once for all of them."""
+        if job in self._idle_jobs:
+            return
+        self._idle_jobs.add(job)
+
+        def run():
+            self._idle_jobs.discard(job)
+            fn()
+        self.root.after_idle(run)
 
     def _redraw_only(self):
         """Redraw with the current plan, without re-planning or touching the
@@ -1204,7 +1367,7 @@ class FlakeCutterApp:
             pt = self._pending_point(event)
             if pt != self._cursor_pt:
                 self._cursor_pt = pt
-                self._redraw_only()
+                self._when_idle("redraw", self._redraw_only)
             return
 
         if not self._dragging or event.xdata is None:
@@ -1218,15 +1381,13 @@ class FlakeCutterApp:
 
         if layer.key == "path":
             self._move_path(dx, dy)
+            self._when_idle("preview", self.update_preview)
         else:
             layer.x_offset += dx
             layer.y_offset += dy
-
+            self._when_idle("redraw", self._redraw_only)
+            self._when_idle("layer_controls", self._load_selected_layer_controls)
         self._last_mouse = (event.xdata, event.ydata)
-        self.update_preview()
-
-        if layer.key == self._selected_layer_key():
-            self._load_selected_layer_controls()
 
     def _on_mouse_release(self, _event):
         self._dragging = False
@@ -1259,19 +1420,21 @@ class FlakeCutterApp:
             ent_h._hide_placeholder()
             ent_w.var.set(f"{cur_w * scale_factor:.2f}")
             ent_h.var.set(f"{cur_h * scale_factor:.2f}")
+            self._when_idle("preview", self.update_preview)
         else:
             layer.scale *= scale_factor
-
-        self.update_preview()
-
-        if layer.key == self._selected_layer_key():
-            self._load_selected_layer_controls()
+            self._when_idle("redraw", self._redraw_only)
+            self._when_idle("layer_controls", self._load_selected_layer_controls)
 
     # ---------- validation/planning ----------
     def _collect_params(self) -> Dict[str, float]:
         return {k: self.entries[k].get_value_or_default(float) for k in self.entries.keys()}
 
     def _validate_common(self, p: Dict[str, float]):
+        # "nan" and "inf" parse as numbers and slip past every comparison below.
+        for key, value in p.items():
+            if not math.isfinite(value):
+                raise ValueError(f"{key.replace('_', ' ')} has to be a finite number.")
         if p["beam_size"] <= 0:
             raise ValueError("Spot size must be greater than 0.")
         # Past 90% the lines get so close that the plan runs to tens of thousands
@@ -1315,6 +1478,19 @@ class FlakeCutterApp:
                 self._draw_scene(self.plan, p)
                 self._set_status("Imported path. " + self._plan_summary(self.plan)
                                  if self.plan else "Nothing imported.")
+            elif self.work_mode == WorkMode.DEFINED:
+                if rebuild or self.plan is None:
+                    plan = self._defined_plan()
+                    if plan is None:
+                        self.plan = None
+                        self.timeline_index = 0
+                    else:
+                        self._replace_plan(plan)
+                        # Drawn whole while it is typed; the scrubber still
+                        # steps through it afterwards.
+                        self.timeline_index = self._timeline_total_steps()
+                self._draw_scene(self.plan, p)
+                self._set_status(self._defined_status())
             elif self.work_mode == WorkMode.RECTANGLE:
                 self._validate_rect(p)
                 if rebuild or self.plan is None:
@@ -1362,12 +1538,14 @@ class FlakeCutterApp:
             return 0
 
     def _image_affine(self, layer: LayerState) -> "mtransforms.Affine2D":
-        """Scale, rotate, then translate an image layer. The rotation lands while
-        the image is still centred on the origin, so it turns about its own middle;
-        the translate then puts it where it belongs. Only images have a transform,
-        nothing else on the plot is moved."""
+        """Flip and scale, rotate, then translate an image layer. The flip and the
+        rotation land while the image is still centred on the origin, so it
+        mirrors and turns about its own middle, and the rotation keeps its
+        meaning on a flipped image; the translate then puts it where it belongs.
+        Only images have a transform, nothing else on the plot is moved."""
         return (mtransforms.Affine2D()
-                .scale(layer.scale)
+                .scale(layer.scale * (-1.0 if layer.flip_x else 1.0),
+                       layer.scale * (-1.0 if layer.flip_y else 1.0))
                 .rotate_deg(layer.base_rotation + layer.rotation)
                 .translate(layer.x_offset, layer.y_offset))
 
@@ -1442,6 +1620,8 @@ class FlakeCutterApp:
 
         if plan is not None:
             self._draw_waypoint_timeline(plan, z + 3)
+        if self.work_mode == WorkMode.DEFINED:
+            self._draw_point_numbers(z + 8)
 
         if rect:
             if self.current_mode == Mode.CUTOUT:
@@ -1452,6 +1632,19 @@ class FlakeCutterApp:
             self._draw_poly_preview(self.safe_poly_pts, SAFE_EDGE, SAFE_FILL,
                                     z + 7, self._poly_closed["safe"])
             self._draw_rubber_band(z + 9)
+
+    def _draw_point_numbers(self, z: int):
+        """The typed points, numbered as in the table, so a row can be found on
+        the plot. Past 60 points the numbers would only be clutter."""
+        pts = self._defined_points
+        if not pts:
+            return
+        self.ax.scatter([p[1] for p in pts], [p[2] for p in pts], s=14,
+                        color=START_COLOUR, zorder=z)
+        if len(pts) <= 60:
+            for n, x, y in pts:
+                self.ax.annotate(str(n), (x, y), xytext=(4, 4), textcoords="offset points",
+                                 fontsize=8, color="#404040", zorder=z + 1)
 
     def _draw_rubber_band(self, z: int):
         """Cursor to last placed point, so the next edge is visible before it
@@ -1580,6 +1773,8 @@ class FlakeCutterApp:
         self.rotation_var = tk.DoubleVar(value=0.0)
         self.xoffset_var = tk.DoubleVar(value=0.0)
         self.yoffset_var = tk.DoubleVar(value=0.0)
+        self.flip_x_var = tk.BooleanVar(value=False)
+        self.flip_y_var = tk.BooleanVar(value=False)
 
         # Only an image has a transform, so these controls stay hidden for
         # anything else -- see _apply_layer_controls.
@@ -1588,21 +1783,34 @@ class FlakeCutterApp:
         for col in range(3):
             self.frame_transform.columnconfigure(col, weight=1)
 
-        self.opacity_slider, self.opacity_entry = self._add_layer_slider(
+        _, self.opacity_entry = self._add_layer_slider(
             self.frame_transform, "Opacity", self.opacity_var, 0.0, 1.0, 0, "1.0")
-        self.scale_slider, self.scale_entry = self._add_layer_slider(
-            self.frame_transform, "Scale", self.scale_var, LAYER_SCALE_RANGE[0], LAYER_SCALE_RANGE[1], 2, "1.0")
-        self.rotation_slider, self.rotation_entry = self._add_layer_slider(
-            self.frame_transform, "Rotation (°)", self.rotation_var, -180.0, 180.0, 4, "0.0")
-        self.xoffset_slider, self.xoffset_entry = self._add_layer_slider(
-            self.frame_transform, "X offset (µm)", self.xoffset_var, -100.0, 100.0, 6, "0.0")
-        self.yoffset_slider, self.yoffset_entry = self._add_layer_slider(
-            self.frame_transform, "Y offset (µm)", self.yoffset_var, -100.0, 100.0, 8, "0.0")
+        _, self.rotation_entry = self._add_layer_slider(
+            self.frame_transform, "Rotation (°)", self.rotation_var, -180.0, 180.0, 2, "0.0")
+        flips = ttk.Frame(self.frame_transform)
+        flips.grid(row=4, column=0, columnspan=3, sticky="w", pady=(8, 0))
+        ttk.Checkbutton(flips, text="Flip horizontally", variable=self.flip_x_var,
+                        command=self._apply_layer_controls).pack(side="left")
+        ttk.Checkbutton(flips, text="Flip vertically", variable=self.flip_y_var,
+                        command=self._apply_layer_controls).pack(side="left", padx=(12, 0))
+
+        # Scale and position, hidden for a fixed layer: a microscope image's are
+        # measured, and moving either would be a lie.
+        self.frame_placement = ttk.Frame(self.frame_transform)
+        self.frame_placement.grid(row=5, column=0, columnspan=3, sticky="ew")
+        for col in range(3):
+            self.frame_placement.columnconfigure(col, weight=1)
+        _, self.scale_entry = self._add_layer_slider(
+            self.frame_placement, "Scale", self.scale_var, LAYER_SCALE_RANGE[0], LAYER_SCALE_RANGE[1], 0, "1.0")
+        _, self.xoffset_entry = self._add_layer_slider(
+            self.frame_placement, "X offset (µm)", self.xoffset_var, -100.0, 100.0, 2, "0.0")
+        _, self.yoffset_entry = self._add_layer_slider(
+            self.frame_placement, "Y offset (µm)", self.yoffset_var, -100.0, 100.0, 4, "0.0")
         # Inside the transform frame, so it only shows for a layer that has boxes
         # to type in.
         ttk.Label(self.frame_transform, text="Type in a box and press Enter to apply it.",
                   wraplength=290, foreground="gray"
-                  ).grid(row=10, column=0, columnspan=3, sticky="w", pady=(8, 0))
+                  ).grid(row=6, column=0, columnspan=3, sticky="w", pady=(8, 0))
 
         ttk.Separator(self.layer_panel).grid(row=7, column=0, columnspan=3, sticky="ew", pady=10)
         self.btn_add_image = ttk.Button(self.layer_panel, text="Add an image…", command=self._upload_image)
@@ -1683,13 +1891,22 @@ class FlakeCutterApp:
 
         return scale, entry
 
+    def _layer_label(self, layer: LayerState) -> str:
+        return (("☑ " if layer.visible else "☐ ") + layer.name
+                + (" (fixed)" if self._layer_fixed(layer) else ""))
+
+    def _relabel_layer(self, key: str):
+        """Rewrite one row of the list in place, keeping it selected."""
+        idx = self.layer_order.index(key)
+        self.layer_list.delete(idx)
+        self.layer_list.insert(idx, self._layer_label(self.layers[key]))
+        self.layer_list.selection_set(idx)
+        self.layer_list.activate(idx)
+
     def _refresh_layer_list(self, select_key: Optional[str] = None):
         self.layer_list.delete(0, tk.END)
         for key in self.layer_order:
-            layer = self.layers[key]
-            prefix = "☑ " if layer.visible else "☐ "
-            suffix = " (fixed)" if self._layer_fixed(layer) else ""
-            self.layer_list.insert(tk.END, prefix + layer.name + suffix)
+            self.layer_list.insert(tk.END, self._layer_label(self.layers[key]))
 
         idx = self.layer_order.index(select_key) if (select_key in self.layer_order) else 0
         self.layer_list.selection_clear(0, tk.END)
@@ -1717,19 +1934,16 @@ class FlakeCutterApp:
         self._updating_layer_controls = True
         try:
             self.layer_visible_var.set(layer.visible)
-            self.opacity_var.set(round(layer.opacity, 3))
-            self.scale_var.set(round(layer.scale, 3))
-            self.rotation_var.set(round(layer.rotation, 2))
-            self.xoffset_var.set(round(layer.x_offset, 2))
-            self.yoffset_var.set(round(layer.y_offset, 2))
-
-            for ent, val in (
-                (self.opacity_entry, layer.opacity),
-                (self.scale_entry, layer.scale),
-                (self.rotation_entry, layer.rotation),
-                (self.xoffset_entry, layer.x_offset),
-                (self.yoffset_entry, layer.y_offset),
+            self.flip_x_var.set(layer.flip_x)
+            self.flip_y_var.set(layer.flip_y)
+            for var, ent, val, digits in (
+                (self.opacity_var, self.opacity_entry, layer.opacity, 3),
+                (self.scale_var, self.scale_entry, layer.scale, 3),
+                (self.rotation_var, self.rotation_entry, layer.rotation, 2),
+                (self.xoffset_var, self.xoffset_entry, layer.x_offset, 2),
+                (self.yoffset_var, self.yoffset_entry, layer.y_offset, 2),
             ):
+                var.set(round(val, digits))
                 if abs(val - float(ent.placeholder)) < 1e-9:
                     ent._show_placeholder()
                 else:
@@ -1738,6 +1952,10 @@ class FlakeCutterApp:
 
             if layer.is_image:
                 self.frame_transform.grid()
+                if self._layer_fixed(layer):
+                    self.frame_placement.grid_remove()
+                else:
+                    self.frame_placement.grid()
             else:
                 self.frame_transform.grid_remove()
         finally:
@@ -1752,17 +1970,23 @@ class FlakeCutterApp:
         layer = self.layers[key]
 
         # Writing slider values onto the stage outline or the cut path would make
-        # the preview disagree with what actually gets cut.
+        # the preview disagree with what actually gets cut, and a fixed layer's
+        # scale and position are measured rather than chosen.
         if layer.is_image:
-            layer.scale = float(self.scale_var.get())
-            layer.rotation = float(self.rotation_var.get())
-            layer.x_offset = float(self.xoffset_var.get())
-            layer.y_offset = float(self.yoffset_var.get())
             layer.opacity = float(self.opacity_var.get())
+            layer.rotation = float(self.rotation_var.get())
+            layer.flip_x = bool(self.flip_x_var.get())
+            layer.flip_y = bool(self.flip_y_var.get())
+            if not self._layer_fixed(layer):
+                layer.scale = float(self.scale_var.get())
+                layer.x_offset = float(self.xoffset_var.get())
+                layer.y_offset = float(self.yoffset_var.get())
 
-        layer.visible = bool(self.layer_visible_var.get())
-        self._refresh_layer_list(select_key=key)
-        self.update_preview(rebuild=False)
+        visible = bool(self.layer_visible_var.get())
+        if visible != layer.visible:
+            layer.visible = visible
+            self._relabel_layer(key)
+        self._when_idle("redraw", self._redraw_only)
 
     def _move_selected_layer(self, direction: int):
         key = self._selected_layer_key()
@@ -1796,16 +2020,17 @@ class FlakeCutterApp:
         if key is None:
             return
         layer = self.layers[key]
-        layer.scale = 1.0
         layer.rotation = 0.0
         layer.opacity = 1.0
-        # A fixed layer's position is measured, not chosen, so Reset must not
-        # drag it back to the origin -- the WITec image belongs where it was taken.
+        layer.flip_x = layer.flip_y = False
+        # A fixed layer's scale and position are measured, not chosen, so Reset
+        # leaves them alone -- the WITec image belongs where it was taken.
         if not self._layer_fixed(layer):
+            layer.scale = 1.0
             layer.x_offset = 0.0
             layer.y_offset = 0.0
-        self._refresh_layer_list(select_key=key)
-        self.update_preview(rebuild=False)
+        self._load_selected_layer_controls()
+        self._redraw_only()
 
     # ---------- image ----------
     def _install_image(self, image, name="Uploaded Image"):
@@ -1813,9 +2038,8 @@ class FlakeCutterApp:
         key = f"image_{self.image_count}"
         layer_name = f"{name} {self.image_count}"
 
-        image = image.convert("RGBA")
-        arr = np.asarray(image)
         w_px, h_px = image.size
+        arr = _display_pixels(image)
         base_w = float(PASTED_IMAGE_WIDTH_UM)
         base_h = base_w * (h_px / max(w_px, 1))
 
@@ -1835,9 +2059,8 @@ class FlakeCutterApp:
 
     def _install_software_image(self, image, snap: "image_acquisition.Snapshot"):
         stage_x, stage_y = snap.stage_x, snap.stage_y
-        image = image.convert("RGBA")
-        arr = np.asarray(image)
         w_px, h_px = image.size
+        arr = _display_pixels(image)
 
         # The first image puts the displayed origin at its centre, so the WITec
         # coordinates never have to be zeroed. Later ones keep that origin and land
@@ -1984,9 +2207,11 @@ class FlakeCutterApp:
             self.btn_undo_pt, self.btn_close_poly, self.btn_clear_safe, self.btn_clear_remove,
             self.btn_plan_free, self.btn_prev_step, self.btn_next_step,
             self.btn_reset, self.btn_show_all, self.btn_import_wp, self.quit_btn,
-            self.btn_add_image, self.btn_get_image, self.btn_save_view
+            self.btn_add_image, self.btn_get_image, self.btn_save_view,
+            self.btn_define_wp
         ):
             w.configure(state=state_main)
+        self.point_table.set_enabled(not running)
         self.chk_fill_vertical.configure(state=state_main)
         self.chk_zigzag.configure(state=state_main)
         self.chk_save_run.configure(state=state_main)
@@ -2013,6 +2238,9 @@ class FlakeCutterApp:
             self.update_preview()
         if self.plan is None:
             return
+        if self.work_mode == WorkMode.DEFINED and self._defined_incomplete:
+            self._set_status(self._defined_status())
+            return
 
         # The speeds and offsets are read straight from the boxes, and an
         # imported path is drawn without them, so check them before firing.
@@ -2030,8 +2258,8 @@ class FlakeCutterApp:
         left = self._leftover_um2(p)
         if left is not None:
             left_txt = f"It will leave {left:.1f} µm² uncut."
-        elif self.work_mode == WorkMode.IMPORTED:
-            left_txt = "Uncut area: not measured, because an imported file carries no shape."
+        elif self.work_mode in (WorkMode.IMPORTED, WorkMode.DEFINED):
+            left_txt = "Uncut area: not measured, because this path has no shape behind it."
         else:
             left_txt = "The uncut area could not be worked out."
         if not messagebox.askyesno(
@@ -2063,6 +2291,8 @@ class FlakeCutterApp:
         ready = self.plan is not None and bool(self.plan.waypoints)
         if ready and self.work_mode == WorkMode.FREE_FEATURE:
             ready = not self._free_plan_dirty
+        if ready and self.work_mode == WorkMode.DEFINED:
+            ready = not self._defined_incomplete
         self.btn_extract_waypoints.configure(state="normal" if ready else "disabled")
 
     def _write_waypoint_block(self, f):
@@ -2140,8 +2370,11 @@ class FlakeCutterApp:
                     self.progress["maximum"] = total
                     self.progress["value"] = cur
                     self._set_status(f"Cutting — waypoint {cur} of {total}")
-                elif tag == "log":
+                elif tag == "failed":
+                    # Modal: this is the one failure that may need doing something
+                    # at the instrument, and a status line can go unseen.
                     self._set_status(item[1])
+                    messagebox.showerror("The run failed", item[1])
                 elif tag == "timing":
                     self._save_timing_data(item[1], item[2], item[3])
                 elif tag == "done":
@@ -2180,8 +2413,12 @@ class FlakeCutterApp:
         started = self._run_started or now
         filename = self._run_data_path()
         safe_pts, remove_pts = self._plan_regions(p)
-        planner = ("spiral" if self.work_mode == WorkMode.RECTANGLE
-                   and is_axis_aligned(p["rotation_deg"]) else "free")
+        if self.work_mode == WorkMode.RECTANGLE and is_axis_aligned(p["rotation_deg"]):
+            planner = "spiral"
+        elif self.work_mode in (WorkMode.RECTANGLE, WorkMode.FREE_FEATURE):
+            planner = "free"
+        else:
+            planner = "none"     # imported or typed in, cut as it stands
 
         kinds: Dict[str, Tuple[float, int]] = {}
         for t_start, t_end, _i, what in events:
@@ -2245,6 +2482,13 @@ class FlakeCutterApp:
                     f.write(f"microscope_image_file={snap.path}\n")
                 f.write(f"probe_position_x={image_acquisition.PROBE_POSITION[0]:.4f}\n")
                 f.write(f"probe_position_y={image_acquisition.PROBE_POSITION[1]:.4f}\n")
+                # A flipped microscope image no longer matches the stage, which
+                # matters for anything drawn on it.
+                flipped = [
+                    f"{lay.name} ({' and '.join(a for a, on in (('horizontally', lay.flip_x), ('vertically', lay.flip_y)) if on)})"
+                    for lay in self.layers.values()
+                    if lay.key.startswith("microscope_") and (lay.flip_x or lay.flip_y)]
+                f.write(f"microscope_images_flipped={'; '.join(flipped) or 'none'}\n")
 
                 f.write("\n[6] PLAN GEOMETRY\n")
                 f.write(f"total_waypoints={len(self.plan.waypoints)}\n")

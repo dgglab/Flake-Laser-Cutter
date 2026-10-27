@@ -121,6 +121,9 @@ def cut(
         z = wc.ZAxis.CurrentSoftwarePos   # hold focus; Z=0 would crash the objective
         loop = asyncio.new_event_loop()
 
+        # Both speeds, since a limit can clip one and not the other. Travel goes
+        # last because the first move is the laser-off approach.
+        _check_speed_control(xy, cut_speed)
         _check_speed_control(xy, travel_speed)
 
         # Constant for the whole run, so set once rather than per scan.
@@ -139,6 +142,13 @@ def cut(
             x, y, want_laser, cut_type = waypoints[i]
 
             if cut_type == SAFE:
+                if laser_on:
+                    # The scan spends seconds setting up before the stage moves;
+                    # with the shutter still open from a fast cut, that is a
+                    # dwell burn on the start point.
+                    t = time.time()
+                    beam.SetVideo()
+                    rec("laser_off", i, t)
                 x0, y0 = waypoints[i - 1][0], waypoints[i - 1][1]
                 line.StartPoint = XYZPosition(x0 + delta_x, y0 + delta_y, z)
                 line.EndPoint = XYZPosition(x + delta_x, y + delta_y, z)

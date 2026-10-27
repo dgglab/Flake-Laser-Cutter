@@ -48,12 +48,13 @@ PARAMETERS = {
     # Line scans
     "linescan_points": 2,
     "linescan_integration_time": 0.001,  # s per point; a scan takes points x this
-    # Realistically, setting the integration time below 0.1 does not change the speed because the overhead of reading the spectrometer data dominates
+    # A scan costs about 8.7 s plus 2.3 s per second asked for here, so going
+    # below 0.01 s saves nothing more. See speed_analysis/README.md.
 }
 
 # ======================================================================
 
-APP_VERSION_INFO = "Last update on 2026/08/25."
+APP_VERSION_INFO = "Last update on 2026/10/26."
 
 def main():
     root = tk.Tk()

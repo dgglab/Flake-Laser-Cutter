@@ -10,6 +10,7 @@ Laser off with SAFE is meaningless; validate_waypoints() rejects it, along with
 any laser-on FAST move that is not axis-aligned.
 """
 
+import math
 from dataclasses import dataclass, field, replace
 from enum import Enum, auto
 from typing import List, Optional, Tuple
@@ -35,6 +36,7 @@ class WorkMode(Enum):
     RECTANGLE = auto()
     FREE_FEATURE = auto()
     IMPORTED = auto()
+    DEFINED = auto()
 
 
 class PassType(Enum):
@@ -75,7 +77,9 @@ def validate_waypoints(waypoints: List[Waypoint]) -> None:
     for i, wp in enumerate(waypoints):
         if len(wp) != 4:
             raise ValueError(f"Waypoint {i} is not (x, y, laser_on, cut_type): {wp!r}")
-        _x, _y, laser_on, cut_type = wp
+        x, y, laser_on, cut_type = wp
+        if not (math.isfinite(x) and math.isfinite(y)):
+            raise ValueError(f"Waypoint {i} has a coordinate that is not a finite number: {wp!r}")
         if cut_type not in (FAST, SAFE):
             raise ValueError(f"Waypoint {i} has unknown cut type {cut_type!r}.")
         if cut_type == SAFE and not laser_on:

@@ -209,18 +209,14 @@ def _offset_paths(poly, d: float, keep, min_len: float) -> List[List[Point]]:
     +-clearance lands exactly on the legal boundary; a larger magnitude is one
     layer deeper. A ring that is already legal is emitted whole, keeping one line
     scan per drawn corner; one that runs into the other edge's exclusion zone is
-    clipped there and comes back as open polylines.
-
-    `keep` of None means do not clip: a mirrored layer is deliberately on the far
-    side of its edge, where the legal region says nothing about it."""
+    clipped there and comes back as open polylines."""
     if poly.is_empty:
         return []
     ring = poly.buffer(d, **_MITRE)
     if ring.is_empty:
         return []
     edge = ring.boundary
-    lines = _polylines_from_geom(
-        edge if keep is None or keep.covers(edge) else edge.intersection(keep))
+    lines = _polylines_from_geom(edge if keep.covers(edge) else edge.intersection(keep))
     out = [_trim_stubs(line, min_len) for line in lines if len(line) >= 2]
     return [line for line in out if LineString(line).length >= min_len]
 
@@ -565,7 +561,10 @@ def _emit_fill(runs: List[Tuple[Point, Point]], ops: List[SegmentOp],
       1. Offset at most the beam radius: step across at the coordinate inside
          *both* runs and pull whichever run reaches past it back to that. The
          pull is free, because a pass's end cap already ablates a beam radius
-         beyond its endpoint.
+         beyond its endpoint. When the next run heads the same way as this one
+         -- two pieces of one scan line either side of a gap -- moving its start
+         back stretches it instead, so that stretch must stay inside the region
+         too.
       2. Otherwise a two-leg laser-on detour, of any length, if one fits inside
          the region.
       3. Otherwise the laser goes off, which is then unavoidable: a protected
@@ -596,7 +595,8 @@ def _emit_fill(runs: List[Tuple[Point, Point]], ops: List[SegmentOp],
                 fwd = 1.0 if exit_[along] >= entry[along] else -1.0
                 if (_survives(prev.start[along], u, back, floor)
                         and _survives(exit_[along], u, -fwd, floor)
-                        and region_test.covers(LineString([at(cursor, u), at(entry, u)]))):
+                        and region_test.covers(LineString([at(cursor, u), at(entry, u)]))
+                        and region_test.covers(LineString([at(entry, u), entry]))):
                     step = u
             if step is not None:
                 prev.end = at(cursor, step)
@@ -607,6 +607,24 @@ def _emit_fill(runs: List[Tuple[Point, Point]], ops: List[SegmentOp],
         ops.append(SegmentOp(entry, exit_, True, PassType.FILL, FAST))
         cursor = exit_
     return cursor
+
+
+def _allowed_region(geom: FreeGeometry, safe_clearance: float,
+                    remove_clearance: float):
+    """Where a laser-on centreline may lie for these clearances: the region
+    _assert_ops_legal accepts, including the slack it allows, so a ring lying
+    exactly on an offset boundary is kept whole. A negative clearance moves the
+    outline instead of the distance, exactly as that check does."""
+    # Half the check's own slack on a grown outline, so a ring clipped exactly
+    # onto it still passes at machine precision.
+    grow = (-remove_clearance + 0.5 * _TOL if remove_clearance < 0
+            else -max(remove_clearance - _TOL, 0.0))
+    region = geom.remove_poly.buffer(grow, **_MITRE)
+    if not geom.safe_poly.is_empty:
+        block = (geom.safe_poly if safe_clearance >= 0 else
+                 geom.safe_poly.buffer(safe_clearance, **_MITRE))
+        region = region.difference(block.buffer(max(safe_clearance, 0.0) - _TOL, **_MITRE))
+    return region.buffer(0)
 
 
 def _assert_ops_legal(ops: List[SegmentOp], geom: FreeGeometry,
@@ -720,27 +738,6 @@ def build_plan_free(
 
     ops: List[SegmentOp] = []
     cursor: Optional[Point] = None
-    keep = geom.legal.buffer(_TOL)
-
-    # Layer 0 of each edge sits on the legal boundary and each further layer is
-    # one spacing deeper into the band, so both edges are cut starting from the
-    # edge itself and working inwards -- outside-in along the REMOVE outline,
-    # inside-out around the SAFE outline. Layers are emitted in that order; only
-    # the rings within one layer are reordered for short travel.
-    #
-    # A negative layer count mirrors the rings to the other side of that edge:
-    # inside the shape being kept, or outside the remove outline, each further
-    # one deeper again. They are not clipped to `legal`, because they are
-    # outside it on purpose.
-    for poly, layers, sign in ((geom.remove_poly, outer_layers, -1.0),
-                               (geom.safe_poly, inner_layers, 1.0)):
-        mirrored = layers < 0
-        for k in range(abs(layers)):
-            d = (-sign if mirrored else sign) * (geom.clearance + k * spacing)
-            paths = _offset_paths(poly, d, None if mirrored else keep, beam_size)
-            if not paths:
-                break   # offsets only grow in magnitude, nothing deeper survives
-            cursor = _emit_outline(_order_paths(paths, cursor), ops, cursor)
 
     # The fill takes over one line spacing past the deepest safe layer. Since
     # spacing < beam_size that leaves no gap, and with zero layers and no extra
@@ -754,6 +751,38 @@ def build_plan_free(
     # closer to the shape being kept than the clearance, which is how you cut
     # into it. For a gap of zero or more this is exactly `legal` cut back.
     safe_clearance = geom.clearance + inner_setback
+
+    # A mirrored layer is the user asking to cut that far past an edge, which is
+    # what a negative clearance means to the legality check.
+    allow_safe, allow_remove = min(geom.clearance, safe_clearance), geom.clearance
+    if inner_layers < 0:
+        allow_safe = min(allow_safe, -(geom.clearance + (-inner_layers - 1) * spacing))
+    if outer_layers < 0:
+        allow_remove = min(allow_remove, -(geom.clearance + (-outer_layers - 1) * spacing))
+
+    # Layer 0 of each edge sits on the legal boundary and each further layer is
+    # one spacing deeper into the band, so both edges are cut starting from the
+    # edge itself and working inwards -- outside-in along the REMOVE outline,
+    # inside-out around the SAFE outline. Layers are emitted in that order; only
+    # the rings within one layer are reordered for short travel.
+    #
+    # A negative layer count mirrors the rings to the other side of that edge:
+    # inside the shape being kept, or outside the remove outline, each further
+    # one deeper again. Those lie outside `legal` on purpose, so they are clipped
+    # to the wider region the check allows them, which still stops a ring where
+    # it would reach the other edge's material.
+    legal_clip = geom.legal.buffer(_TOL)
+    mirror_clip = _allowed_region(geom, allow_safe, allow_remove)
+    for poly, layers, sign in ((geom.remove_poly, outer_layers, -1.0),
+                               (geom.safe_poly, inner_layers, 1.0)):
+        mirrored = layers < 0
+        for k in range(abs(layers)):
+            d = (-sign if mirrored else sign) * (geom.clearance + k * spacing)
+            paths = _offset_paths(poly, d, mirror_clip if mirrored else legal_clip, beam_size)
+            if not paths:
+                break   # offsets only grow in magnitude, nothing deeper survives
+            cursor = _emit_outline(_order_paths(paths, cursor), ops, cursor)
+
     fill_region = geom.remove_poly.buffer(-(geom.clearance + outer_setback), **_MITRE)
     if not geom.safe_poly.is_empty:
         fill_region = fill_region.difference(
@@ -799,14 +828,5 @@ def build_plan_free(
     if not ops:
         raise ValueError("Nothing to cut for these settings.")
 
-    # A mirrored layer is the user asking to cut that far past an edge, which is
-    # what a negative clearance means to the check below.
-    allow_safe, allow_remove = safe_clearance, geom.clearance
-    if inner_layers < 0:
-        allow_safe = min(allow_safe,
-                         -(geom.clearance + (-inner_layers - 1) * spacing))
-    if outer_layers < 0:
-        allow_remove = min(allow_remove,
-                           -(geom.clearance + (-outer_layers - 1) * spacing))
-    _assert_ops_legal(ops, geom, min(geom.clearance, allow_safe), allow_remove)
+    _assert_ops_legal(ops, geom, allow_safe, allow_remove)
     return build_plan(ops, warnings)

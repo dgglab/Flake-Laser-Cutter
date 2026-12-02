@@ -181,6 +181,16 @@ def align_dependents(layers: Dict[str, "LayerState"], key: str) -> List[str]:
             if lay.align is not None and lay.align.reference_key == key]
 
 
+def microscope_insert_index(layer_order: List[str], layers: Dict[str, "LayerState"]) -> int:
+    """Index at which a new microscope image goes: just under the cut path, but
+    never below an aligned overlay (it would hide it)."""
+    idx = layer_order.index("path") + 1
+    for i, k in enumerate(layer_order):
+        if layers[k].align is not None:
+            idx = max(idx, i + 1)
+    return idx
+
+
 def _display_pixels(image) -> np.ndarray:
     """RGBA pixels to draw, shrunk to IMAGE_DISPLAY_MAX_PX on the long side."""
     image = image.convert("RGBA")
@@ -2301,7 +2311,7 @@ class FlakeCutterApp:
 
         # Straight under the cut path, so the newest image is over the older
         # ones but under the path and the field of view.
-        self.layer_order.insert(self.layer_order.index("path") + 1, key)
+        self.layer_order.insert(microscope_insert_index(self.layer_order, self.layers), key)
 
         if not self._view_contains(centre):
             self._centre_view_on(centre)

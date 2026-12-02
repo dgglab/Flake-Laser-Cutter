@@ -178,7 +178,7 @@ class _Panel:
         self.view = view
         self.ax.clear()
         self._artists = []
-        self.ax.set_aspect("equal", adjustable="datalim")
+        self.ax.set_aspect("equal", adjustable="box")
         self.ax.tick_params(labelsize=8)
         w, h = view.img_w, view.img_h
         trans = mtransforms.Affine2D(self.matrix()) + self.ax.transData
@@ -438,10 +438,14 @@ class AlignWindow:
         if fr is not None and fr.residuals is not None:
             res = dict(zip(self.editor.complete_indices(), fr.residuals))
         fmt = lambda p: "" if p is None else "(%.1f, %.1f)" % p
+        # Reference points are stored reference-local but shown in the display
+        # µm of the right panel's axes, so the table matches what you click.
+        ref_panel = self.panels[1]
+        ref_fmt = lambda p: "" if p is None else fmt(ref_panel.to_display(p))
         self.table.delete(*self.table.get_children())
         for i, (o, r) in enumerate(self.editor.pairs):
             self.table.insert("", "end", iid=str(i), values=(
-                i + 1, fmt(o), fmt(r), "%.2f" % res[i] if i in res else ""))
+                i + 1, fmt(o), ref_fmt(r), "%.2f" % res[i] if i in res else ""))
         if self.selected is not None and self.selected < len(self.editor.pairs):
             self.table.selection_set(str(self.selected))
         else:

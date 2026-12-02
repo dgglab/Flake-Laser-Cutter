@@ -285,3 +285,19 @@ def test_changing_reference_asks_before_clearing(monkeypatch, answer):
         win.cancel()
     finally:
         root.destroy()
+
+
+def test_pair_table_shows_reference_in_display_coordinates():
+    root = _tk_root()
+    try:
+        overlay = _view("ov", "Image 2", 64, 48, np.eye(3), False, 1)
+        R = np.array([[0.0, -2.0, 30.0], [2.0, 0.0, -10.0], [0, 0, 1.0]])
+        ref = _view("ref", "Microscope image 1", 80, 60, R, True, 2)
+        win = open_align_window(root, overlay, [ref], None, lambda a: None)
+        _press(win.panels[0], 5.0, 6.0)
+        _press(win.panels[1], 36.0, -2.0)
+        vals = win.table.item("0", "values")
+        assert vals[2] == "(36.0, -2.0)"       # display µm, not local (4.0, -3.0)
+        win.cancel()
+    finally:
+        root.destroy()

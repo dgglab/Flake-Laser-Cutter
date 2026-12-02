@@ -18,6 +18,7 @@ Given a REMOVE polygon and an optional SAFE polygon to protect:
 All offsets are mitre-joined, so a straight drawn edge stays a straight cut.
 """
 
+import math
 from dataclasses import dataclass, field
 from typing import Dict, List, Optional, Tuple
 
@@ -716,12 +717,23 @@ def leftover_um2(waypoints, safe_pts: List[Point], remove_pts: List[Point],
     return float(geom.cut_region.difference(unary_union(burn)).area)
 
 
+def isolation_ring_count(width: float, beam_size: float, spacing: float) -> int:
+    """How many rings an isolation band of `width` needs.
+
+    One ring is one spot wide and each further ring adds one line spacing, so the
+    band is `beam_size + (n - 1) * spacing` wide. The 1e-9 slack keeps a width
+    that is an exact multiple from rounding up to an extra ring on float noise.
+    """
+    return max(1, math.ceil((width - beam_size) / spacing - 1e-9) + 1)
+
+
 def build_plan_free(
     params: Dict[str, float],
     safe_poly_pts: List[Point],
     remove_poly_pts: List[Point],
     vertical_fill: bool = False,
     zigzag_safe_edge: bool = False,
+    isolate_first: bool = False,
 ) -> PlanResult:
     beam_size = params["beam_size"]
     r = beam_size / 2.0
@@ -735,6 +747,22 @@ def build_plan_free(
     geom = prepare_free_geometry(safe_poly_pts, remove_poly_pts,
                                  beam_size, params["beam_margin_um"])
     warnings = list(geom.warnings)
+
+    if isolate_first:
+        if geom.safe_poly.is_empty:
+            raise ValueError("Isolate first needs an area to keep.")
+        iso_width = params["isolation_width_um"]
+        if iso_width < beam_size:
+            raise ValueError(
+                f"Isolation width must be at least the spot size ({beam_size:.3g} µm).")
+        # The drift allowance is how far the beam may wander off the band's edge,
+        # so past this the outer ring could land on the kept shape itself.
+        drift_limit = iso_width - r
+        # Tiny slack: the limit itself is a legal value and float noise must not reject it.
+        if not 0.0 <= params["drift_allowance_um"] <= drift_limit + 1e-9:
+            raise ValueError(
+                f"Drift allowance must be between 0 and {drift_limit:.3g} µm "
+                "(isolation width minus half the spot size).")
 
     ops: List[SegmentOp] = []
     cursor: Optional[Point] = None

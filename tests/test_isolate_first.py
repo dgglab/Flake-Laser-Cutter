@@ -216,3 +216,30 @@ def test_negative_gap_is_ignored_with_isolate_first(PARAMS):
     odd = build_plan_free(dict(PARAMS, safe_edge_gap_um=-0.2, safe_layers_inner=-1),
                           square(10), big_square(), isolate_first=True)
     assert odd.waypoints == plain.waypoints
+
+
+import io
+
+from design_file import read_design, write_design
+from path_rectangle import build_plan_rectangle
+from plan_types import Mode
+
+
+def test_rotated_rectangle_cutout_forwards_isolate(PARAMS):
+    p = dict(PARAMS, center_x=0, center_y=0, rect_w=10, rect_h=10, kerf_width=8, rotation_deg=30)
+    plan = build_plan_rectangle(p, Mode.CUTOUT, isolate_first=True)
+    first_on = next(i for i, wp in enumerate(plan.waypoints) if wp[2])
+    assert plan.waypoints[first_on][3] == "safe"
+
+
+def test_design_round_trip_carries_isolate_first():
+    buf = io.StringIO()
+    write_design(buf, {"work_mode": "FREE_FEATURE", "isolate_first": True,
+                       "params": {"isolation_width_um": 2.5, "drift_allowance_um": 0.8}})
+    d = read_design(buf.getvalue())
+    assert d["isolate_first"] is True and d["params"]["isolation_width_um"] == 2.5
+
+
+def test_old_design_without_new_keys_reads_as_off():
+    d = read_design("work_mode=FREE_FEATURE\nzigzag_safe_edge=False\nbeam_size=0.66\n")
+    assert d.get("isolate_first", False) is False and "isolation_width_um" not in d["params"]

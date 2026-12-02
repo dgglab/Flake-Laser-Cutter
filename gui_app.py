@@ -137,6 +137,7 @@ INSTRUCTIONS_TAIL = (
 # offsets, line-scan timing -- only affect how the path is executed, so editing
 # one must not throw the plan away.
 FREE_GEOMETRY_KEYS = {"beam_size", "overlap", "beam_margin_um",
+                      "isolation_width_um", "drift_allowance_um",
                       "safe_layers_outer", "safe_layers_inner", "safe_edge_gap_um"}
 
 
@@ -587,6 +588,29 @@ class FlakeCutterApp:
                         "without moving any line scan. Set 1 to leave a 1 µm ring that only "
                         "line scans touch, or a negative value to let the fill cut into that "
                         "shape.")
+        self.isolate_var = tk.BooleanVar(value=False)
+        self.chk_isolate = ttk.Checkbutton(
+            self.frame_fill, text="Isolate keep area first", variable=self.isolate_var,
+            command=self._on_isolate_toggle)
+        self.chk_isolate.grid(row=8, column=0, columnspan=3, sticky="w", pady=(2, 0))
+        ToolTip(self.chk_isolate,
+                "Cuts a band of line scans around the shape you are keeping before anything "
+                "else, so it is cut free from the surrounding flake first. Each scan runs past "
+                "its corners by the drift allowance, and the fill overlaps the band by the same "
+                "amount. Replaces line scans on the keep edge, the extra gap and the zigzag "
+                "while ticked.")
+        self.lbl_isolation_width, self.ent_isolation_width = self._add_entry(
+            self.frame_fill, "isolation_width_um", "Isolation width (µm)", 9,
+            "How wide the band of line scans around the keep area is. Rings are added, each "
+            "overlapping the last, until the band is at least this wide.")
+        self.lbl_drift_allowance, self.ent_drift_allowance = self._add_entry(
+            self.frame_fill, "drift_allowance_um", "Drift allowance (µm)", 10,
+            "How far each band scan runs past the corner it ends at, to cover the stage "
+            "drifting at the start of a scan. The fill overlaps the band by the same amount.")
+        # The settings the band replaces, so they can be greyed out while it is ticked.
+        self._isolate_replaced = (self.entries["safe_layers_inner"],
+                                  self.entries["safe_edge_gap_um"], self.chk_zigzag)
+        self._sync_isolate_controls()
 
         self.frame_linescan = ttk.Frame(self.left)
         self.frame_linescan.grid(row=8, column=0, sticky="ew")
@@ -731,6 +755,30 @@ class FlakeCutterApp:
             self._mark_free_dirty()
         self.update_preview()
 
+    def _sync_isolate_controls(self, running: bool = False):
+        """Grey out whichever settings the isolate-first option does not use: the
+        band's two boxes when it is off, the settings it replaces when it is on."""
+        isolate = bool(self.isolate_var.get())
+        free = "disabled" if running else "normal"
+        band = "normal" if isolate and not running else "disabled"
+        replaced = "disabled" if isolate or running else "normal"
+        self.chk_isolate.configure(state=free)
+        for ent in (self.ent_isolation_width, self.ent_drift_allowance):
+            ent.configure(state=band)
+        for w in self._isolate_replaced:
+            w.configure(state=replaced)
+
+    def _on_isolate_toggle(self):
+        self._sync_isolate_controls(self._is_running())
+        self._on_fill_option_change()
+
+    def _plan_warnings(self, plan: PlanResult) -> List[str]:
+        """The planner's warnings, plus a note when the band would be cut last."""
+        warnings = list(plan.warnings)
+        if self.isolate_var.get() and self.reverse_var.get():
+            warnings.append("Cut in reverse order is on, so the isolation band will be cut last.")
+        return warnings
+
     def _design(self) -> Dict:
         """Everything needed to rebuild this cut, not just repeat it: the mode,
         every box, and the shape itself -- the drawn corners in free mode, the
@@ -740,6 +788,7 @@ class FlakeCutterApp:
             "cut_mode": self.current_mode.name,
             "fill_vertical": bool(self.fill_vertical_var.get()),
             "zigzag_safe_edge": bool(self.zigzag_var.get()),
+            "isolate_first": bool(self.isolate_var.get()),
             "params": self._collect_params(),
         }
         if self.work_mode == WorkMode.FREE_FEATURE:
@@ -765,6 +814,8 @@ class FlakeCutterApp:
             self.current_mode = Mode[design["cut_mode"]]
         self.fill_vertical_var.set(bool(design.get("fill_vertical", False)))
         self.zigzag_var.set(bool(design.get("zigzag_safe_edge", False)))
+        self.isolate_var.set(bool(design.get("isolate_first", False)))
+        self._sync_isolate_controls(self._is_running())
 
         if mode == WorkMode.FREE_FEATURE:
             self.remove_poly_pts[:] = design.get("remove_pts", [])
@@ -1075,11 +1126,12 @@ class FlakeCutterApp:
             self._validate_common(p)
             plan = build_plan_free(p, safe_pts, self.remove_poly_pts,
                                    vertical_fill=bool(self.fill_vertical_var.get()),
-                                   zigzag_safe_edge=bool(self.zigzag_var.get()))
+                                   zigzag_safe_edge=bool(self.zigzag_var.get()),
+                                   isolate_first=bool(self.isolate_var.get()))
             self._set_plan(plan)
             self._free_plan_dirty = False
             self.update_preview(rebuild=False)
-            self._set_status("Planned. " + self._plan_summary(plan), plan.warnings)
+            self._set_status("Planned. " + self._plan_summary(plan), self._plan_warnings(plan))
         except Exception as e:
             self.plan = None
             self.timeline_index = 0
@@ -1497,16 +1549,17 @@ class FlakeCutterApp:
                     self._replace_plan(build_plan_rectangle(
                         p, self.current_mode,
                         vertical_fill=bool(self.fill_vertical_var.get()),
-                        zigzag_safe_edge=bool(self.zigzag_var.get())))
+                        zigzag_safe_edge=bool(self.zigzag_var.get()),
+                        isolate_first=bool(self.isolate_var.get())))
                 self._draw_scene(self.plan, p)
-                self._set_status(self._plan_summary(self.plan), self.plan.warnings)
+                self._set_status(self._plan_summary(self.plan), self._plan_warnings(self.plan))
             else:
                 if not SHAPELY_AVAILABLE:
                     raise RuntimeError(SHAPELY_MISSING)
                 if self.plan is not None and (not self._free_plan_dirty):
                     self._draw_scene(self.plan, p)
                     self._set_status("Planned. " + self._plan_summary(self.plan),
-                                     self.plan.warnings)
+                                     self._plan_warnings(self.plan))
                 else:
                     self.plan = None
                     self.timeline_index = 0
@@ -2218,6 +2271,7 @@ class FlakeCutterApp:
         self.chk_reverse.configure(state=state_main)
         for ent in self.entry_order:
             ent.configure(state=state_main)
+        self._sync_isolate_controls(running)
         if running:
             self.ent_run_name.configure(state="disabled")
         else:
@@ -2446,6 +2500,7 @@ class FlakeCutterApp:
                 f.write(f"planner={planner}\n")
                 f.write(f"fill_vertical={bool(self.fill_vertical_var.get())}\n")
                 f.write(f"zigzag_safe_edge={bool(self.zigzag_var.get())}\n")
+                f.write(f"isolate_first={bool(self.isolate_var.get())}\n")
                 f.write(f"reverse_order={bool(self.reverse_var.get())}\n")
 
                 f.write("\n[2] SHAPE AS PLANNED\n")

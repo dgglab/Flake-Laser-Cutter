@@ -93,9 +93,19 @@ Let `c` = clearance (beam radius + margin), `r` = beam radius,
   `_emit_fill` pulls run ends back by up to `r` where rows join, so the
   footprint scallops inward between lines.
   Measured on a pentagon (10 µm kept, defaults): cut back by `B − d + r`, the
-  worst-case overlap was only 0.73 µm for d = 1 µm; cut back by `B − d`, it is
-  1.07 µm. The fill's closest burn is then `c + (n−1)·s − d` from the kept
-  shape (0.71 µm at the defaults), still outside the clearance.
+  worst-case overlap was only 0.73 µm for d = 1 µm; cut back by `B − d`, it was
+  1.07 µm for that one placement.
+- **Row margin (added during implementation):** the fill's scan rows are
+  anchored to the bounds of the whole fill region, not to the band, so the row
+  nearest a band edge can sit up to one pitch inside it. Cut back by `B − d`
+  alone, a sweep of 80 placements (3–8 sided shapes, four rotations, four
+  region sizes) found 48 below the promised overlap, worst 0.87 µm at d = 1.
+  The fill is therefore cut back by `B − d − m` with `m = max(0, s − r)`
+  (0.13 µm at the defaults). With it the same sweep found none below d, at
+  d = 1 (worst 1.00 µm) and at d = 0.5 (worst 0.51 µm).
+  The fill's closest centreline is then `c + (n−1)·s + r − d − m` from the
+  kept shape (0.91 µm at the defaults), and its closest burn 0.58 µm, still
+  outside the clearance.
 
 ### Corner overshoot (no gaps where line scans meet)
 

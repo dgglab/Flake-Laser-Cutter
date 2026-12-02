@@ -4,12 +4,14 @@ Date: 2026-12-02 · Branch: `jordan/isolate-first` · Status: written, awaiting 
 
 ## Why
 
-Rhombohedral (ABC) domains are found in an IR camera image, where they show as a
-contrast difference that the WITec's optical image does not show. To cut around
-a domain, Jordan needs the IR image lying accurately on top of the microscope
-image in the cutter's stage coordinates, then draws the area to keep around the
-domain on it. The cut follows that drawn shape, so the overlay's accuracy in µm
-is the accuracy of the cut.
+The overlay is **any image** of the same sample that shows something the WITec's
+optical image does not: an IR camera image (where rhombohedral ABC domains show
+as a contrast difference, the motivating example), a Raman map, an AFM scan, a
+higher-magnification optical image, and so on. To cut around a feature seen only
+in that image, Jordan needs it lying accurately on top of the microscope image in
+the cutter's stage coordinates, then draws the area to keep on it. The cut
+follows that drawn shape, so the overlay's accuracy in µm is the accuracy of the
+cut. Nothing in the alignment depends on what the overlay shows.
 
 Today an uploaded or pasted image can only be placed by hand (drag, scroll to
 scale, rotation slider), with scale, rotation, flip and shift as its only
@@ -23,7 +25,7 @@ cutter.
 
 ## Goals
 
-- From a selected image layer (the overlay, typically an IR image), open an
+- From a selected image layer (the overlay: any uploaded or pasted image), open an
   alignment window showing the overlay and a reference image side by side.
 - Click matching features in both (landmark pairs); see the similarity and affine
   fits with their RMS error in µm; pick one and apply it.
@@ -34,9 +36,14 @@ cutter.
 
 ## Non-goals
 
-- Projective (perspective) fits. The IR camera looks straight down, affine is
+- Projective (perspective) fits. Images from microscopes, cameras on microscopes
+  and scanning probes (optical, IR, Raman, AFM) look straight down, so affine is
   enough, and matplotlib displays affine transforms natively; projective would
-  need the pixels re-rendered.
+  need the pixels re-rendered. An image taken at an angle (e.g. a phone photo of
+  a screen) will not align well; that is accepted.
+- Raw instrument files (`.ptw` IR movies, AFM `.ibw`/`.spm`, Raman data cubes).
+  The overlay must be an image file Pillow opens (PNG, JPEG, BMP, TIFF including
+  16-bit and 32-bit float); export to one of those first.
 - Saving the aligned overlay inside a saved design or waypoint file. Designs hold
   shapes and settings, not images.
 - Automatic feature matching. Landmarks are clicked by hand.
@@ -89,7 +96,7 @@ cutter.
   projective model**, with a header crediting the source file. numpy only, no GUI.
 - It fits `F`: overlay-local µm → reference-local µm, as a 3×3 matrix.
 - Similarity needs ≥ 2 pairs and cannot mirror; affine needs ≥ 3 pairs and can.
-  If the IR image is mirrored relative to the WITec view, similarity shows a large
+  If the overlay is mirrored relative to the WITec view, similarity shows a large
   RMS and affine a small one.
 - RMS is reported in µm in the reference's local frame. Reference-local µm are
   real µm for a microscope image.
@@ -143,8 +150,8 @@ A `tk.Toplevel`, modal to the main window, with two matplotlib axes (one figure,
 two subplots, or two canvases; builder's choice) and a side panel.
 
 ```
-┌──────────────────────── Align "IR image 2" ─────────────────────────┐
-│ Overlay: IR image 2          │ Reference: [Microscope image 3 ▾]     │
+┌──────────────────────── Align "Image 2" ────────────────────────────┐
+│ Overlay: Image 2             │ Reference: [Microscope image 3 ▾]     │
 │                              │                                       │
 │   ① ×        ② ×             │      ① ×         ② ×                  │
 │          ③ ×                 │            ③ ×                        │
@@ -176,7 +183,7 @@ two subplots, or two canvases; builder's choice) and a side panel.
   pair. Pairs are numbered. A pair is complete when both sides have a point; the
   next click on a side that already holds an unpaired point moves that point
   instead of starting a new pair. Markers are a cross and a number, in a colour
-  that shows on both a grey IR image and a colour optical image.
+  that shows on both greyscale and colour images.
 - **Navigation:** scroll zooms about the pointer and dragging with the right or
   middle button pans, in each panel independently. A plain left-drag on an
   existing marker moves it. "Fit" buttons (one per panel) reset that panel's view.
@@ -205,13 +212,17 @@ two subplots, or two canvases; builder's choice) and a side panel.
 `_install_image` (`gui_app.py:2093`) currently passes the image straight to
 `_display_pixels`, which converts to RGBA. A 16-bit (`I;16`, `I`) or float (`F`)
 image would saturate. Stretch such images to 8-bit (min→0, max→255) first, as
-Image Aligner's `compose.load_image` does. Apply EXIF orientation too.
-Applies to every upload and paste, not only to this feature.
+Image Aligner's `compose.load_image` does, ignoring NaN/inf pixels (common in
+exported Raman and AFM maps) when finding the range and showing them as fully
+transparent. Apply EXIF orientation too. Images that already have an alpha
+channel (e.g. colour-map PNGs) keep it. A multi-frame TIFF uses its first frame,
+and the status bar says so. Applies to every upload and paste, not only to this
+feature.
 
 ### Run log
 
 In the run log's image section, one line per aligned overlay, for traceability of
-which IR image a cut was traced from:
+which overlay image a cut was traced from:
 
 ```
 overlay_alignment=<overlay name> -> <reference name>, <model>, <n> pairs, rms <x> um
@@ -231,7 +242,9 @@ or `overlay_alignment=none`. If the reference was deleted after alignment, say
   `to_reference_local(reference_affine, display_pt)`. Tests: a point clicked on
   the reference in display coordinates, stored locally, and re-projected after the
   reference is rotated or flipped, lands back on the same reference feature.
-- The image stretch on a synthetic `I;16` image (output spans 0–255).
+- The image stretch on synthetic images: `I;16` (output spans 0–255); `F` with
+  NaN and inf pixels (range taken from finite pixels only, non-finite pixels
+  transparent); an RGBA image keeps its alpha; a two-frame TIFF loads frame 0.
 - The window itself is checked by hand. A list of manual checks goes in the plan.
 
 ## Left to the builder

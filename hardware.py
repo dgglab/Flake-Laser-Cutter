@@ -104,6 +104,8 @@ def cut(
     # Module lookups go inside the try: a name that differs on another SDK
     # version must not escape holding write access with the shutter open.
     loop = None
+    seq = None
+    viewers_were = None
     laser_on = False
     missed = 0
     reached = -1
@@ -130,6 +132,13 @@ def cut(
         line.setScanModeToContinuous()
         line.NumberOfPoints = int(linescan_points)
         line.IntegrationTime = float(linescan_integration_time)
+
+        # A line scan here is a cut, not a measurement, but WITec Control treats
+        # it as one: every scan would open its own viewer window. Off for the run,
+        # put back as it was in the finally below.
+        seq = wc.ActiveSequencer
+        viewers_were = seq.ShowViewers
+        seq.ShowViewers = False
 
         t = time.time()
         beam.SetVideo()   # laser off before the first move
@@ -202,6 +211,14 @@ def cut(
             rec("laser_off_final", reached, t)
         except Exception as e:
             laser_error = e
+
+        # Needs write access, so before the release. A failure only leaves
+        # viewers off, which is not worth masking the real error for.
+        if viewers_were is not None:
+            try:
+                seq.ShowViewers = viewers_were
+            except Exception as e:
+                print(f"[hardware] WARNING: could not restore WITec's viewer setting: {e}")
 
         if loop is not None:
             loop.close()

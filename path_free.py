@@ -408,6 +408,48 @@ def _emit_outline(rings: List[List[Point]], ops: List[SegmentOp],
     return cursor
 
 
+def _overshoot_edge(a: Point, b: Point, e: float, clip) -> Optional[Tuple[Point, Point]]:
+    """The line scan for band edge a->b: the edge extended `e` past both ends so
+    that drift cannot open a gap where two scans meet, then clipped to `clip`.
+    At a convex corner the extension lies in the legal region and survives; at a
+    concave corner it points into the kept shape's exclusion zone and is clipped
+    away. Clipping can also split the line; only the piece holding the original
+    edge is kept. Oriented a->b, or None if nothing is left."""
+    length = _dist(a, b)
+    if length < 1e-12:
+        return None
+    u = ((b[0] - a[0]) / length, (b[1] - a[1]) / length)
+    ext = LineString([(a[0] - e * u[0], a[1] - e * u[1]),
+                      (b[0] + e * u[0], b[1] + e * u[1])]).intersection(clip)
+    mid = _SPoint((a[0] + b[0]) / 2.0, (a[1] + b[1]) / 2.0)
+    pieces = [g for g in getattr(ext, "geoms", [ext])
+              if g.geom_type == "LineString" and not g.is_empty]
+    for piece in pieces:
+        if piece.distance(mid) <= _TOL:
+            p0, p1 = piece.coords[0][:2], piece.coords[-1][:2]
+            if (p1[0] - p0[0]) * u[0] + (p1[1] - p0[1]) * u[1] < 0:
+                p0, p1 = p1, p0
+            return (p0, p1)
+    return None
+
+
+def _emit_band(rings: List[List[Point]], ops: List[SegmentOp],
+               cursor: Optional[Point], e: float, clip) -> Optional[Point]:
+    """One line scan per edge of each ring. Consecutive scans cross rather than
+    meet at a vertex (each overshoots the corner), so each is its own laser-off
+    move to the next scan's start instead of a continuous polyline."""
+    for ring in rings:
+        for i in range(1, len(ring)):
+            scan = _overshoot_edge(ring[i - 1], ring[i], e, clip)
+            if scan is None:
+                continue
+            if cursor is not None and _dist(cursor, scan[0]) > 1e-10:
+                ops.append(SegmentOp(cursor, scan[0], False, PassType.TRAVEL, FAST))
+            ops.append(SegmentOp(scan[0], scan[1], True, PassType.OUTLINE, SAFE))
+            cursor = scan[1]
+    return cursor
+
+
 def _legal_corner(a: Point, b: Point, floor: float, region_test) -> Optional[Point]:
     """Corner of a two-leg axis-aligned laser-on path from a to b that stays
     inside the fill region, or None if the laser has to go off for the jump.
@@ -785,6 +827,8 @@ def build_plan_free(
     allow_safe, allow_remove = min(geom.clearance, safe_clearance), geom.clearance
     if inner_layers < 0:
         allow_safe = min(allow_safe, -(geom.clearance + (-inner_layers - 1) * spacing))
+    if isolate_first:
+        allow_safe = geom.clearance   # the band stays on the legal boundary
     if outer_layers < 0:
         allow_remove = min(allow_remove, -(geom.clearance + (-outer_layers - 1) * spacing))
 
@@ -801,8 +845,31 @@ def build_plan_free(
     # it would reach the other edge's material.
     legal_clip = geom.legal.buffer(_TOL)
     mirror_clip = _allowed_region(geom, allow_safe, allow_remove)
-    for poly, layers, sign in ((geom.remove_poly, outer_layers, -1.0),
-                               (geom.safe_poly, inner_layers, 1.0)):
+    layer_sets = [(geom.remove_poly, outer_layers, -1.0),
+                  (geom.safe_poly, inner_layers, 1.0)]
+    if isolate_first:
+        # The band replaces the inner layers: it is cut first so the kept flake
+        # is detached before anything else is touched.
+        n_rings = isolation_ring_count(iso_width, beam_size, spacing)
+        e = params["drift_allowance_um"]
+        closed = []
+        for k in range(n_rings):
+            paths = _offset_paths(geom.safe_poly, geom.clearance + k * spacing,
+                                  legal_clip, beam_size)
+            if not paths:
+                break
+            closed.append(all(_dist(p[0], p[-1]) < 1e-12 for p in paths))
+            cursor = _emit_band(_order_paths(paths, cursor), ops, cursor, e, legal_clip)
+        if not closed or not closed[0]:
+            warnings.append(
+                "The area to keep touches the edge of the area to remove, so it "
+                "cannot be fully isolated: the isolation band is open there.")
+        elif sum(closed) < n_rings:
+            warnings.append(
+                "The isolation band is thinner than asked in places: only "
+                f"{sum(closed)} of {n_rings} rings close all the way round.")
+        layer_sets = layer_sets[:1]
+    for poly, layers, sign in layer_sets:
         mirrored = layers < 0
         for k in range(abs(layers)):
             d = (-sign if mirrored else sign) * (geom.clearance + k * spacing)

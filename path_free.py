@@ -800,12 +800,12 @@ def build_plan_free(
                 f"Isolation width must be at least the spot size ({beam_size:.3g} µm).")
         # The drift allowance is how far the beam may wander off the band's edge,
         # so past this the outer ring could land on the kept shape itself.
-        drift_limit = iso_width - r
+        drift_limit = iso_width - r - max(0.0, spacing - r)
         # Tiny slack: the limit itself is a legal value and float noise must not reject it.
         if not 0.0 <= params["drift_allowance_um"] <= drift_limit + 1e-9:
             raise ValueError(
                 f"Drift allowance must be between 0 and {drift_limit:.3g} µm "
-                "(isolation width minus half the spot size).")
+                "(isolation width minus half the spot size and the fill row margin).")
         # The band replaces what these settings were for, so they must not act.
         inner_layers, safe_edge_gap, zigzag_safe_edge = 0, 0.0, False
 
@@ -830,7 +830,12 @@ def build_plan_free(
         e = params["drift_allowance_um"]
         n_rings = isolation_ring_count(iso_width, beam_size, spacing)
         band_edge = geom.clearance + (n_rings - 1) * spacing + r
-        safe_clearance = band_edge - e
+        # Row quantisation: fill rows are anchored to the fill region's bounds, so
+        # the row nearest a band edge can sit up to one pitch inside it, and its
+        # footprint covers only r of that. Cutting back a further s - r keeps the
+        # overlap at least e.
+        m = max(0.0, spacing - r)
+        safe_clearance = band_edge - e - m
 
     # A mirrored layer is the user asking to cut that far past an edge, which is
     # what a negative clearance means to the legality check.

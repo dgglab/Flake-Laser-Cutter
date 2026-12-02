@@ -21,8 +21,8 @@ def test_ring_count_exact_multiple_does_not_round_up():
 @pytest.mark.parametrize("keep, width, drift, message", [
     ([], 2.0, 1.0, "Isolate first needs an area to keep."),
     (square(10), 0.5, 0.0, "Isolation width must be at least the spot size (0.66 µm)."),
-    (square(10), 2.0, -0.1, "Drift allowance must be between 0 and 1.67 µm"),
-    (square(10), 2.0, 1.7, "Drift allowance must be between 0 and 1.67 µm"),
+    (square(10), 2.0, -0.1, "Drift allowance must be between 0 and 1.54 µm"),
+    (square(10), 2.0, 1.7, "Drift allowance must be between 0 and 1.54 µm"),
 ])
 def test_isolate_validation(PARAMS, keep, width, drift, message):
     p = dict(PARAMS, isolation_width_um=width, drift_allowance_um=drift)
@@ -31,7 +31,7 @@ def test_isolate_validation(PARAMS, keep, width, drift, message):
 
 
 def test_drift_at_limit_is_accepted(PARAMS):
-    p = dict(PARAMS, drift_allowance_um=2.0 - 0.33)
+    p = dict(PARAMS, drift_allowance_um=2.0 - 0.33 - 0.13)
     build_plan_free(p, square(10), big_square(), isolate_first=True)
 
 
@@ -182,10 +182,19 @@ def test_fill_overlaps_band_by_at_least_drift(PARAMS, sides):
     assert worst_overlap(plan, keep, B) >= 1.0
 
 
+@pytest.mark.parametrize("sides", [5, 6])
+@pytest.mark.parametrize("rot", [0.1, 0.37])
+@pytest.mark.parametrize("half", [15.0, 15.17])
+def test_fill_overlap_holds_across_rotations_and_sizes(PARAMS, sides, rot, half):
+    keep = regular_polygon(sides, 5, rot)
+    plan = build_plan_free(PARAMS, keep, big_square(half), isolate_first=True)
+    assert worst_overlap(plan, keep, 0.33 + 3 * 0.46 + 0.33) >= 1.0
+
+
 def test_fill_stays_outside_band_core(PARAMS):
     keep = regular_polygon(5, 5)
     plan = build_plan_free(PARAMS, keep, big_square(15), isolate_first=True)
-    assert min(LineString(seg).distance(Polygon(keep)) for seg in fast_laser_on(plan)) >= 1.04 - 1e-6
+    assert min(LineString(seg).distance(Polygon(keep)) for seg in fast_laser_on(plan)) >= 0.91 - 1e-6
 
 
 def test_order_band_then_outer_scans_then_fill(PARAMS):

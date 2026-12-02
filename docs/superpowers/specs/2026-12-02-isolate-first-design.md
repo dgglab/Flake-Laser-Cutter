@@ -86,7 +86,8 @@ Let `c` = clearance (beam radius + margin), `r` = beam radius,
   exactly as inner safe layer k is today (`_offset_paths(geom.safe_poly, c + k·s, legal_clip, beam_size)`).
 - **Band outer footprint edge:** `B = c + (n−1)·s + r` from the kept shape.
 - **Fill:** its region is cut back from the kept shape by
-  `B − drift_allowance_um` instead of the current `c + inner_setback`. That is
+  `B − drift_allowance_um − m` (row margin `m`, next bullet) instead of the
+  current `c + inner_setback`. The `B − drift_allowance_um` part is already
   one beam radius further in than a plain `drift_allowance_um` overlap needs.
   The extra `r` makes up for the raster's ragged inner edge: along a slanted
   edge the fill lines end on the boundary only at each scan line, and

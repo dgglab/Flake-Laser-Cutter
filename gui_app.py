@@ -775,7 +775,11 @@ class FlakeCutterApp:
     def _plan_warnings(self, plan: PlanResult) -> List[str]:
         """The planner's warnings, plus a note when the band would be cut last."""
         warnings = list(plan.warnings)
-        if self.isolate_var.get() and self.reverse_var.get():
+        has_band = self.work_mode == WorkMode.FREE_FEATURE or (
+            self.work_mode == WorkMode.RECTANGLE and self.current_mode == Mode.CUTOUT
+            and not is_axis_aligned(
+                self.entries["rotation_deg"].get_value_or_default(float)))
+        if self.isolate_var.get() and self.reverse_var.get() and has_band:
             warnings.append("Cut in reverse order is on, so the isolation band will be cut last.")
         return warnings
 

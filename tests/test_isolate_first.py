@@ -1,9 +1,10 @@
+import math
 import re
 
 import pytest
 
 from conftest import big_square, square
-from path_free import build_plan_free, isolation_ring_count
+from path_free import _overshoot_edge, build_plan_free, isolation_ring_count
 
 
 def test_ring_count_defaults():
@@ -243,3 +244,47 @@ def test_design_round_trip_carries_isolate_first():
 def test_old_design_without_new_keys_reads_as_off():
     d = read_design("work_mode=FREE_FEATURE\nzigzag_safe_edge=False\nbeam_size=0.66\n")
     assert d.get("isolate_first", False) is False and "isolation_width_um" not in d["params"]
+
+
+def _tip_triangle(deg):
+    half = 10 * math.tan(math.radians(deg / 2))
+    return [(-half, 0), (half, 0), (0, 10)]
+
+
+def test_sharp_tip_warns_and_is_legal(PARAMS):
+    plan = build_plan_free(PARAMS, _tip_triangle(5), big_square(), isolate_first=True)
+    assert any("corner sharper than about 11.5" in w for w in plan.warnings)
+    plan = build_plan_free(PARAMS, _tip_triangle(15), big_square(), isolate_first=True)
+    assert not any("corner sharper" in w for w in plan.warnings)
+
+
+def test_rotated_rectangle_remove_ignores_isolate(PARAMS):
+    p = dict(PARAMS, center_x=0, center_y=0, rect_w=10, rect_h=10, kerf_width=8, rotation_deg=30)
+    on = build_plan_rectangle(p, Mode.REMOVE, isolate_first=True)
+    off = build_plan_rectangle(p, Mode.REMOVE, isolate_first=False)
+    assert on.waypoints == off.waypoints
+
+
+def test_convex_overshoot_is_exactly_e_hexagon(PARAMS):
+    keep = regular_polygon(6, 5)
+    plan = build_plan_free(PARAMS, keep, big_square(), isolate_first=True)
+    ring = ring0(plan, keep)
+    pairs = matched(ring, mitre_edge_lengths(keep, 0.33))
+    assert len(pairs) == 6
+    for (a, b), lm in pairs:
+        assert _dist(a, b) == pytest.approx(lm + 2 * 1.0, abs=1e-6)
+
+
+def test_overshoot_edge_picks_piece_containing_edge():
+    from shapely.geometry import box
+    clip = box(0, -1, 4, 1).union(box(6, -1, 10, 1))
+    a, b = (1.0, 0.0), (3.0, 0.0)
+    # Extending by 5 would bridge the gap, but only the piece holding the edge is kept.
+    p0, p1 = _overshoot_edge(a, b, 5.0, clip)
+    assert p0[0] == pytest.approx(0.0) and p1[0] == pytest.approx(4.0)
+    # Oriented a->b even when given right to left, in the second box.
+    q0, q1 = _overshoot_edge((9.0, 0.0), (7.0, 0.0), 5.0, clip)
+    assert q0[0] == pytest.approx(10.0) and q1[0] == pytest.approx(6.0)
+    # Clip leaves only the edge: no overshoot survives.
+    r0, r1 = _overshoot_edge(a, b, 1.0, box(1, -1, 3, 1))
+    assert r0 == pytest.approx(a) and r1 == pytest.approx(b)

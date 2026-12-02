@@ -32,6 +32,7 @@ from plan_types import (
 try:
     from shapely.geometry import Polygon, LineString
     from shapely.geometry import Point as _SPoint
+    from shapely.geometry.polygon import orient
     from shapely.ops import unary_union, polygonize
     from shapely.prepared import prep
     SHAPELY_AVAILABLE = True
@@ -406,6 +407,27 @@ def _emit_outline(rings: List[List[Point]], ops: List[SegmentOp],
             ops.append(SegmentOp(ring[i - 1], ring[i], True, PassType.OUTLINE, SAFE))
         cursor = ring[-1]
     return cursor
+
+
+def _has_sharp_convex_corner(shape, limit_deg: float) -> bool:
+    """True if any convex vertex of the polygon(s) has an interior angle below
+    `limit_deg`."""
+    for poly in getattr(shape, "geoms", [shape]):
+        if poly.geom_type != "Polygon" or poly.is_empty:
+            continue
+        pts = list(orient(poly).exterior.coords)[:-1]
+        n = len(pts)
+        for i in range(n):
+            p, q, nx = pts[i - 1], pts[i], pts[(i + 1) % n]
+            u = (p[0] - q[0], p[1] - q[1])
+            v = (nx[0] - q[0], nx[1] - q[1])
+            cross = v[0] * u[1] - v[1] * u[0]   # > 0 for a convex vertex of a CCW ring
+            if cross <= 0:
+                continue
+            ang = math.degrees(math.atan2(cross, u[0] * v[0] + u[1] * v[1]))
+            if ang < limit_deg:
+                return True
+    return False
 
 
 def _overshoot_edge(a: Point, b: Point, e: float, clip) -> Optional[Tuple[Point, Point]]:
@@ -798,8 +820,15 @@ def build_plan_free(
         if iso_width < beam_size:
             raise ValueError(
                 f"Isolation width must be at least the spot size ({beam_size:.3g} µm).")
-        # The drift allowance is how far the beam may wander off the band's edge,
-        # so past this the outer ring could land on the kept shape itself.
+        # Past this limit the fill's closest centreline (B - e - m from the kept
+        # shape) would be less than the clearance c away from it, and
+        # _assert_ops_legal would raise.
+        tip_deg = math.degrees(2.0 * math.asin(1.0 / _MITRE["mitre_limit"]))
+        if _has_sharp_convex_corner(geom.safe_poly, tip_deg):
+            warnings.append(
+                f"The area to keep has a corner sharper than about {tip_deg:.1f}°: a "
+                "small patch of material ahead of that tip will be left uncut. It is "
+                "enclosed by the isolation band, so the domain is still isolated.")
         drift_limit = iso_width - r - max(0.0, spacing - r)
         # Tiny slack: the limit itself is a legal value and float noise must not reject it.
         if not 0.0 <= params["drift_allowance_um"] <= drift_limit + 1e-9:
@@ -825,15 +854,15 @@ def build_plan_free(
     # into it. For a gap of zero or more this is exactly `legal` cut back.
     safe_clearance = geom.clearance + inner_setback
     if isolate_first:
-        # The fill stops partway into the band (outer edge B), so the beam
-        # footprints overlap by the drift allowance e: cut back by B - e.
+        # The fill stops partway into the band (outer edge B) and is cut back by
+        # B - e - m, so its beam footprints overlap the band by at least the drift
+        # allowance e. Row quantisation is the reason for m: fill rows are anchored
+        # to the fill region's bounds, so the row nearest a band edge can sit up to
+        # one pitch inside it, and its footprint covers only r of that. Cutting back
+        # a further m = s - r keeps the overlap at least e.
         e = params["drift_allowance_um"]
         n_rings = isolation_ring_count(iso_width, beam_size, spacing)
         band_edge = geom.clearance + (n_rings - 1) * spacing + r
-        # Row quantisation: fill rows are anchored to the fill region's bounds, so
-        # the row nearest a band edge can sit up to one pitch inside it, and its
-        # footprint covers only r of that. Cutting back a further s - r keeps the
-        # overlap at least e.
         m = max(0.0, spacing - r)
         safe_clearance = band_edge - e - m
 
@@ -875,8 +904,9 @@ def build_plan_free(
             cursor = _emit_band(_order_paths(paths, cursor), ops, cursor, e, legal_clip)
         if not closed or not closed[0]:
             warnings.append(
-                "The area to keep touches the edge of the area to remove, so it "
-                "cannot be fully isolated: the isolation band is open there.")
+                "The area to keep is too close to, or outside, the edge of the area "
+                "to remove, so it cannot be fully isolated: the isolation band is "
+                "open there.")
         elif sum(closed) < n_rings:
             warnings.append(
                 "The isolation band is thinner than asked in places: only "

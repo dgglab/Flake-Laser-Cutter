@@ -37,6 +37,7 @@ from path_rectangle import build_plan_rectangle, rect_regions, is_axis_aligned
 from path_free import build_plan_free, leftover_um2, SHAPELY_AVAILABLE
 import hardware
 import image_acquisition
+from overlay_image import prepare_image
 from image_acquisition import get_coord_image_sync
 from gui_widgets import (ToolTip, PlaceholderEntry, HoldToRepeat, ScrollPanel,
                          PointTable, format_trimmed_number)
@@ -2090,7 +2091,11 @@ class FlakeCutterApp:
         self._redraw_only()
 
     # ---------- image ----------
-    def _install_image(self, image, name="Uploaded Image"):
+    def _install_image(self, image, name="Uploaded Image", notes=()):
+        # `notes` carries what an earlier prepare_image call found on the open
+        # file (a .copy() drops frame count); preparing again is then a no-op.
+        image, new_notes = prepare_image(image)
+        notes = [*notes, *new_notes]
         self.image_count += 1
         key = f"image_{self.image_count}"
         layer_name = f"{name} {self.image_count}"
@@ -2112,6 +2117,7 @@ class FlakeCutterApp:
         self._set_status(
             f"Added {layer_name}, {w_px}×{h_px} px shown as {base_w:.1f}×{base_h:.1f} µm. "
             f"Select it in the layer list to move or resize it."
+            + "".join(f" {n}" for n in notes)
         )
 
     def _install_software_image(self, image, snap: "image_acquisition.Snapshot"):
@@ -2205,7 +2211,8 @@ class FlakeCutterApp:
         try:
             from PIL import Image
             with Image.open(path) as img:
-                self._install_image(img.copy(), name="Image")
+                prepared, notes = prepare_image(img)   # needs the open file's frames/EXIF
+            self._install_image(prepared, name="Image", notes=notes)
         except Exception as e:
             messagebox.showerror("Could not open that image", str(e))
 
@@ -2245,7 +2252,8 @@ class FlakeCutterApp:
             # A copied FILE arrives as a list of paths, not as a bitmap.
             if isinstance(data, list) and data:
                 with Image.open(data[0]) as img:
-                    self._install_image(img.copy(), name="Pasted Image")
+                    prepared, notes = prepare_image(img)
+                self._install_image(prepared, name="Pasted Image", notes=notes)
                 return "break"
             self._set_status("There is no image on the clipboard.")
         except Exception as e:

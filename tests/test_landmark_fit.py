@@ -160,3 +160,15 @@ def test_flatten_keeps_on_screen_placement():
     assert flat.reference_key is None and flat.reference_pts == [] and flat.overlay_pts == [(0, 0)]
     assert flat.model == "affine" and flat.rms == 0.1
     assert np.allclose(flat.matrix, R @ F)
+
+
+def test_flatten_then_draw_matches_live_draw():
+    """Deleting a reference flattens its overlays; the flattened matrix must
+    draw the overlay exactly where the live R @ F did."""
+    rng = np.random.default_rng(7)
+    for _ in range(20):
+        R, F = np.eye(3), np.eye(3)
+        R[:2, :] = rng.normal(size=(2, 3)) * [1, 1, 50]
+        F[:2, :] = rng.normal(size=(2, 3)) * [1, 1, 50]
+        flat = flatten(Alignment("k", "affine", [], [], F, None), R)
+        assert np.allclose(overlay_display_matrix(R, F), flat.matrix)

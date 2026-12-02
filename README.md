@@ -78,6 +78,16 @@ Microscope and pasted images can be flipped horizontally or vertically in the la
 
 ---
 
+## Lining an image up with the microscope image
+
+An uploaded or pasted image (an IR camera frame, a Raman or AFM map, an earlier photo) can be placed on a microscope image by clicking the same features in both. Select the image in the layer list and press *Align to microscope image…*. In the window that opens, click a feature on the left (your image), then the same feature on the right (the reference), and repeat. Similarity (shift, turn, uniform scale) needs at least 2 pairs and affine (also stretch and shear) at least 3. Click more than the minimum: with the minimum the RMS is always near zero and says nothing about the accuracy. Pick the model and press *Apply*. Cancel, or closing the window, changes nothing.
+
+The image is then pinned (shown as "(aligned)" in the layer list), sits directly above its reference, and follows it if the reference is later turned, flipped or moved. Turn its Opacity down to check the fit by eye. Deleting the reference leaves the image where it was, still pinned. *Reset* removes the alignment and returns the image to manual placement. Aligning only changes how an image is drawn, never a cut path. Each run log lists the alignments in force (`overlay_alignment=`).
+
+Images load from PNG, JPEG, BMP and TIFF files, or the clipboard. 16-bit and floating-point images (for example exported maps) are stretched to their own range, with NaN and infinite pixels left transparent; a multi-page TIFF uses its first page.
+
+---
+
 ## Offsets
 
 |                  | What it is                                                                                                            |
@@ -144,6 +154,9 @@ The first pass might not be perfect due to hardware limitations. Play around wit
 | `design_file.py`       | The design behind a path: how it is written and read back.                 |
 | `hardware.py`          | Executes a waypoint list on the instrument. One public function, `cut()`.  |
 | `image_acquisition.py` | A microscope image, plus the calibration needed to place it.               |
+| `landmark_fit.py`      | Landmark-pair fits and the frames an aligned image is drawn through.       |
+| `overlay_align.py`     | The window for aligning an image to another by clicked landmark pairs.     |
+| `overlay_image.py`     | Loads any image (16-bit, float, multi-page) as a picture to show.          |
 | `Simple_files/`        | Minimal reference scripts, and the standalone path plotter.                |
 
 The boundary that matters is `hardware.py`. It contains nothing but stage and laser commands: it takes a waypoint list, executes it, and reports what happened. No planning, no geometry, no drawing. It and `image_acquisition.py` are the only two files that touch the SDK at all, and `hardware.py` is the only one that moves the stage or opens the shutter. Everything upstream of it produces a waypoint list and everything downstream reads a file, which is why the rest of the program can be run and checked with no instrument attached.

@@ -38,6 +38,8 @@ from path_free import build_plan_free, leftover_um2, SHAPELY_AVAILABLE
 import hardware
 import image_acquisition
 from overlay_image import prepare_image
+from landmark_fit import Alignment, flatten, overlay_display_matrix
+from overlay_align import ImageView, open_align_window
 from image_acquisition import get_coord_image_sync
 from gui_widgets import (ToolTip, PlaceholderEntry, HoldToRepeat, ScrollPanel,
                          PointTable, format_trimmed_number)
@@ -165,6 +167,9 @@ class LayerState:
     img_data: Optional[np.ndarray] = None
     img_w: float = 0.0
     img_h: float = 0.0
+    # Set once the image is aligned to another by landmarks; it is then drawn
+    # through the alignment and its own placement above is ignored.
+    align: Optional[Alignment] = None
 
 
 def _display_pixels(image) -> np.ndarray:
@@ -287,6 +292,8 @@ class FlakeCutterApp:
         self._hold_prev = HoldToRepeat(self.root, self._timeline_prev)
 
         self._updating_layer_controls = False
+        # The open alignment window, if any; see _dialog_open.
+        self._align_window = None
         # Redraws asked for while one is already waiting; see _when_idle.
         self._idle_jobs = set()
         # Microscope images are added as they are fetched, each one under the
@@ -1072,10 +1079,19 @@ class FlakeCutterApp:
         self._set_status(f"Took the last point off the {self._poly_name(target)}; "
                          f"{len(pts)} left.")
 
+    def _dialog_open(self) -> bool:
+        """Whether the modal alignment window is up. The main window's bind_all
+        keys (Enter, Ctrl+V) also fire for keys pressed in it, and must not act
+        on the main window from there."""
+        w = self._align_window
+        return w is not None and bool(w.top.winfo_exists())
+
     def _on_enter_key(self, _event=None):
         """Enter closes whichever polygon is being drawn. A parameter entry's
         own Return binding returns "break", so typing in a box does not reach
         this."""
+        if self._dialog_open():
+            return None
         if self._drawing_target in ("safe", "remove") and not self._is_running():
             self._close_current_poly()
             return "break"
@@ -1397,8 +1413,10 @@ class FlakeCutterApp:
         Fixed: the field-of-view outline, and a microscope image, whose position
         and um/px scale are both measured -- moving either would be a lie. Free: a
         pasted or uploaded image, which has no true position, and the cut path,
-        because moving that moves the cut."""
-        return layer.key == "stage" or layer.key.startswith("microscope_")
+        because moving that moves the cut. An image aligned by landmarks is
+        fixed too: it is placed by the alignment, not by hand."""
+        return (layer.key == "stage" or layer.key.startswith("microscope_")
+                or layer.align is not None)
 
     def _nothing_to_drag(self, layer: LayerState) -> bool:
         """An empty cut path. Dragging pans the view instead, rather than looking
@@ -1600,7 +1618,16 @@ class FlakeCutterApp:
         rotation land while the image is still centred on the origin, so it
         mirrors and turns about its own middle, and the rotation keeps its
         meaning on a flipped image; the translate then puts it where it belongs.
-        Only images have a transform, nothing else on the plot is moved."""
+        Only images have a transform, nothing else on the plot is moved.
+
+        An aligned image ignores all that: it is drawn through its alignment,
+        following its reference's current transform if it still has one."""
+        a = layer.align
+        if a is not None:
+            if a.reference_key is not None:
+                R = self._image_affine(self.layers[a.reference_key]).get_matrix()
+                return mtransforms.Affine2D(overlay_display_matrix(R, a.matrix))
+            return mtransforms.Affine2D(a.matrix)
         return (mtransforms.Affine2D()
                 .scale(layer.scale * (-1.0 if layer.flip_x else 1.0),
                        layer.scale * (-1.0 if layer.flip_y else 1.0))
@@ -1843,9 +1870,15 @@ class FlakeCutterApp:
 
         _, self.opacity_entry = self._add_layer_slider(
             self.frame_transform, "Opacity", self.opacity_var, 0.0, 1.0, 0, "1.0")
+        # Rotation and flips are hidden for an aligned image, which the
+        # alignment places; opacity stays, to check the alignment by eye.
+        self.frame_rotation = ttk.Frame(self.frame_transform)
+        self.frame_rotation.grid(row=2, column=0, columnspan=3, sticky="ew")
+        for col in range(3):
+            self.frame_rotation.columnconfigure(col, weight=1)
         _, self.rotation_entry = self._add_layer_slider(
-            self.frame_transform, "Rotation (°)", self.rotation_var, -180.0, 180.0, 2, "0.0")
-        flips = ttk.Frame(self.frame_transform)
+            self.frame_rotation, "Rotation (°)", self.rotation_var, -180.0, 180.0, 0, "0.0")
+        self.frame_flips = flips = ttk.Frame(self.frame_transform)
         flips.grid(row=4, column=0, columnspan=3, sticky="w", pady=(8, 0))
         ttk.Checkbutton(flips, text="Flip horizontally", variable=self.flip_x_var,
                         command=self._apply_layer_controls).pack(side="left")
@@ -1872,20 +1905,25 @@ class FlakeCutterApp:
 
         ttk.Separator(self.layer_panel).grid(row=7, column=0, columnspan=3, sticky="ew", pady=10)
         self.btn_add_image = ttk.Button(self.layer_panel, text="Add an image…", command=self._upload_image)
+        self.btn_align = ttk.Button(self.layer_panel, text="Align to microscope image…",
+                                    command=self._open_align_window, state="disabled")
+        ToolTip(self.btn_align, "Line the selected image up with a microscope image (or "
+                                "another image) by clicking the same features in both.")
         self.btn_get_image = ttk.Button(self.layer_panel, text="Get microscope image", command=self._fetch_software_image)
         self.btn_save_view = ttk.Button(self.layer_panel, text="Save this view…", command=self._on_save_view)
         self.btn_add_image.grid(row=8, column=0, columnspan=3, sticky="ew")
-        self.btn_get_image.grid(row=9, column=0, columnspan=3, sticky="ew", pady=(4, 0))
-        self.btn_save_view.grid(row=10, column=0, columnspan=3, sticky="ew", pady=(4, 0))
+        self.btn_align.grid(row=9, column=0, columnspan=3, sticky="ew", pady=(4, 0))
+        self.btn_get_image.grid(row=10, column=0, columnspan=3, sticky="ew", pady=(4, 0))
+        self.btn_save_view.grid(row=11, column=0, columnspan=3, sticky="ew", pady=(4, 0))
         ttk.Label(
             self.layer_panel,
             text="Ctrl+V pastes a screenshot.\nTurn COM Automation on in WITec before getting "
                  "an image.",
             wraplength=290, foreground="gray"
-        ).grid(row=11, column=0, columnspan=3, sticky="w", pady=(6, 0))
+        ).grid(row=12, column=0, columnspan=3, sticky="w", pady=(6, 0))
 
         ttk.Label(self.layer_panel, text="Physical setup:", style="Section.TLabel"
-                  ).grid(row=12, column=0, columnspan=3, sticky="w", pady=(30, 0))
+                  ).grid(row=13, column=0, columnspan=3, sticky="w", pady=(30, 0))
         ttk.Label(
             self.layer_panel, justify="left",
             text="Set the notch filter turret to 1064.\n"
@@ -1895,7 +1933,7 @@ class FlakeCutterApp:
                  "Focus on the sample optically; the laser does not need focusing.\n"
                  "RECOMMENDED: mount the sample with clips. They reduce drift noticeably.",
             wraplength=290
-        ).grid(row=13, column=0, columnspan=3, sticky="w")
+        ).grid(row=14, column=0, columnspan=3, sticky="w")
 
         for col in range(3):
             self.layer_panel.columnconfigure(col, weight=1)
@@ -1950,8 +1988,9 @@ class FlakeCutterApp:
         return scale, entry
 
     def _layer_label(self, layer: LayerState) -> str:
-        return (("☑ " if layer.visible else "☐ ") + layer.name
-                + (" (fixed)" if self._layer_fixed(layer) else ""))
+        suffix = (" (aligned)" if layer.align is not None
+                  else " (fixed)" if self._layer_fixed(layer) else "")
+        return ("☑ " if layer.visible else "☐ ") + layer.name + suffix
 
     def _relabel_layer(self, key: str):
         """Rewrite one row of the list in place, keeping it selected."""
@@ -2010,6 +2049,9 @@ class FlakeCutterApp:
 
             if layer.is_image:
                 self.frame_transform.grid()
+                aligned = layer.align is not None
+                for frame in (self.frame_rotation, self.frame_flips):
+                    frame.grid_remove() if aligned else frame.grid()
                 if self._layer_fixed(layer):
                     self.frame_placement.grid_remove()
                 else:
@@ -2018,6 +2060,7 @@ class FlakeCutterApp:
                 self.frame_transform.grid_remove()
         finally:
             self._updating_layer_controls = False
+        self._refresh_align_button()
 
     def _apply_layer_controls(self):
         if self._updating_layer_controls:
@@ -2030,8 +2073,11 @@ class FlakeCutterApp:
         # Writing slider values onto the stage outline or the cut path would make
         # the preview disagree with what actually gets cut, and a fixed layer's
         # scale and position are measured rather than chosen.
+        # An aligned image takes only opacity (and Visible, below): the
+        # alignment places it.
         if layer.is_image:
             layer.opacity = float(self.opacity_var.get())
+        if layer.is_image and layer.align is None:
             layer.rotation = float(self.rotation_var.get())
             layer.flip_x = bool(self.flip_x_var.get())
             layer.flip_y = bool(self.flip_y_var.get())
@@ -2067,17 +2113,32 @@ class FlakeCutterApp:
         if key in ("stage", "path"):
             self._set_status(f"{self.layers[key].name} can't be deleted. Untick Visible to hide it.")
             return
+        # Overlays aligned to this layer keep their on-screen placement: flatten
+        # them with its transform while it still exists.
+        kept = []
+        overlays = [lay for lay in self.layers.values()
+                    if lay.align is not None and lay.align.reference_key == key]
+        if overlays:
+            R = self._image_affine(self.layers[key]).get_matrix()
+            for lay in overlays:
+                lay.align = flatten(lay.align, R)
+                kept.append(lay.name)
         self.layer_order.remove(key)
         name = self.layers.pop(key).name
         self._refresh_layer_list(select_key="stage")
         self.update_preview(rebuild=False)
-        self._set_status(f"Deleted {name}.")
+        self._set_status(f"Deleted {name}."
+                         + "".join(f" {n} kept its placement; its reference was deleted."
+                                   for n in kept))
 
     def _reset_selected_layer(self):
         key = self._selected_layer_key()
         if key is None:
             return
         layer = self.layers[key]
+        # Reset unpins an aligned image; it then resets like any free image.
+        was_aligned = layer.align is not None
+        layer.align = None
         layer.rotation = 0.0
         layer.opacity = 1.0
         layer.flip_x = layer.flip_y = False
@@ -2087,8 +2148,66 @@ class FlakeCutterApp:
             layer.scale = 1.0
             layer.x_offset = 0.0
             layer.y_offset = 0.0
+        if was_aligned:
+            self._relabel_layer(key)
         self._load_selected_layer_controls()
         self._redraw_only()
+
+    # ---------- landmark alignment ----------
+    @staticmethod
+    def _key_number(key: str) -> int:
+        try:
+            return int(key.rsplit("_", 1)[1])
+        except (IndexError, ValueError):
+            return 0
+
+    def _align_references(self, overlay_key: str) -> List[str]:
+        """Layers the overlay can be aligned to: every other image that is not
+        itself aligned (no chains), microscope images first, newest first."""
+        keys = [k for k, lay in self.layers.items()
+                if lay.is_image and k != overlay_key and lay.align is None]
+        return sorted(keys, key=lambda k: (not k.startswith("microscope_"),
+                                           -self._key_number(k)))
+
+    def _can_align(self, key: Optional[str]) -> bool:
+        layer = self.layers.get(key) if key else None
+        return (layer is not None and layer.is_image
+                and not key.startswith("microscope_")
+                and bool(self._align_references(key)))
+
+    def _refresh_align_button(self):
+        self.btn_align.configure(
+            state="normal" if self._can_align(self._selected_layer_key()) else "disabled")
+
+    def _image_view(self, layer: LayerState) -> ImageView:
+        return ImageView(layer.key, layer.name, layer.img_data, layer.img_w, layer.img_h,
+                         self._image_affine(layer).get_matrix(),
+                         layer.key.startswith("microscope_"))
+
+    def _open_align_window(self):
+        key = self._selected_layer_key()
+        if not self._can_align(key) or self._dialog_open():
+            return
+        layer = self.layers[key]
+        refs = [self._image_view(self.layers[k]) for k in self._align_references(key)]
+        self._align_window = open_align_window(
+            self.root, self._image_view(layer), refs, layer.align,
+            lambda a, k=key: self._on_align_apply(k, a))
+
+    def _on_align_apply(self, key: str, alignment: Alignment):
+        """Pin the overlay to its reference and put it directly above it, so its
+        opacity can be turned down to check the alignment by eye."""
+        layer = self.layers.get(key)
+        ref = self.layers.get(alignment.reference_key)
+        if layer is None or ref is None:
+            return
+        layer.align = alignment
+        self.layer_order.remove(key)
+        self.layer_order.insert(self.layer_order.index(ref.key), key)
+        self._refresh_layer_list(select_key=key)
+        self.update_preview(rebuild=False)
+        self._set_status(f"Aligned {layer.name} to {ref.name}: {alignment.model}, "
+                         f"{len(alignment.overlay_pts)} pairs, RMS {alignment.rms:.2f} µm.")
 
     # ---------- image ----------
     def _install_image(self, image, name="Uploaded Image", notes=()):
@@ -2241,6 +2360,8 @@ class FlakeCutterApp:
     def _paste_image_from_clipboard(self, event=None):
         # bind_all fires even with the focus in a number box; let the entry
         # handle its own paste there.
+        if self._dialog_open():
+            return None
         if event is not None and isinstance(getattr(event, "widget", None), (tk.Entry, ttk.Entry)):
             return None
         try:
@@ -2556,6 +2677,21 @@ class FlakeCutterApp:
                     for lay in self.layers.values()
                     if lay.key.startswith("microscope_") and (lay.flip_x or lay.flip_y)]
                 f.write(f"microscope_images_flipped={'; '.join(flipped) or 'none'}\n")
+                # Which overlay image a cut may have been traced from, and how it
+                # was placed.
+                aligned = [lay for lay in self.layers.values() if lay.align is not None]
+                for lay in aligned:
+                    a = lay.align
+                    n = len(a.overlay_pts)
+                    if a.reference_key is not None and a.reference_key in self.layers:
+                        f.write(f"overlay_alignment={lay.name} -> "
+                                f"{self.layers[a.reference_key].name}, {a.model}, "
+                                f"{n} pairs, rms {a.rms:.3f} um\n")
+                    else:
+                        f.write(f"overlay_alignment={lay.name} -> (reference deleted, "
+                                f"placement kept), {a.model}, {n} pairs\n")
+                if not aligned:
+                    f.write("overlay_alignment=none\n")
 
                 f.write("\n[6] PLAN GEOMETRY\n")
                 f.write(f"total_waypoints={len(self.plan.waypoints)}\n")

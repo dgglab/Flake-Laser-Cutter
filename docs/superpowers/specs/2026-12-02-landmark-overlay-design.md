@@ -113,8 +113,10 @@ cutter.
   later rotated, flipped or nudged. The overlay's own scale, rotation, flip and
   offset are ignored while aligned.
 - **No chains** *(my call)*: only an image layer with `align is None` can be a
-  reference. So `_image_affine` of an overlay is always exactly one level deep, no
-  cycle can form, and aligning a layer never moves another overlay.
+  reference, and a layer that another overlay depends on (is its reference)
+  cannot itself be aligned until that overlay is reset. So `_image_affine` of an
+  overlay is always exactly one level deep, no cycle can form, and aligning a
+  layer never moves another overlay.
 - If the reference layer is deleted, the overlay keeps its last on-screen
   placement. The alignment's `matrix` is replaced by the fixed display-frame
   matrix it was being drawn with, `reference_key` is cleared, and
@@ -142,7 +144,10 @@ cutter.
   image.
 - New button **"Align to microscope image…"** in the layer panel's button area,
   under "Add an image…". It is enabled only when the selected layer is an image
-  layer that is not a microscope image, and at least one other image layer exists.
+  layer that is not a microscope image, no other overlay depends on it (is
+  aligned to it), and at least one other image layer exists that is not itself
+  aligned. When another overlay depends on it, the button's tooltip says which one
+  to reset first.
 
 ### The alignment window (`overlay_align.py`)
 

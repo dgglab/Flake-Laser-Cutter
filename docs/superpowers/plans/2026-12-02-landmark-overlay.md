@@ -173,7 +173,7 @@ def test_flatten_keeps_on_screen_placement():
   - `_layer_fixed` is true for aligned layers.
   - Label suffix ` (aligned)`.
   - For an aligned layer, `_load_selected_layer_controls` hides the rotation slider, the flip boxes and the placement frame but keeps opacity. `_apply_layer_controls` writes only opacity and visibility for it.
-  - Button "Align to microscope image…": enabled iff the selected layer is an image, its key does not start with `microscope_`, and at least one other image layer with `align is None` exists. Re-evaluated in `_load_selected_layer_controls` and after layer add/delete.
+  - Button "Align to microscope image…": enabled iff the selected layer is an image, its key does not start with `microscope_`, no layer's `align.reference_key` equals its key (a layer another overlay depends on cannot be aligned: no chains; the tooltip names the overlay to reset first), and at least one other image layer with `align is None` exists. `on_apply` refuses with a status line, changing nothing, if the reference is now aligned or the overlay is now some layer's reference. Re-evaluated in `_load_selected_layer_controls` and after layer add/delete.
   - `on_apply`:
     - sets `layer.align`;
     - moves the overlay in `layer_order` to directly above its reference: remove it, then insert it at the reference's current index (index 0 is the top of the list and is drawn on top, as the panel's "The top of this list is drawn on top." says);

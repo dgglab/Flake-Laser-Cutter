@@ -46,6 +46,8 @@ from gui_widgets import (ToolTip, PlaceholderEntry, HoldToRepeat, ScrollPanel,
 
 APP_TITLE = "Flake Cutter"
 PROJECT_URL = "https://github.com/dgglab/Flake-Laser-Cutter"
+ALIGN_TIP = ("Line the selected image up with a microscope image (or another "
+             "image) by clicking the same features in both.")
 WINDOW_SIZE = "1300x830"
 WINDOW_MIN_SIZE = (1100, 700)
 # Smallest the plot is allowed to get. It otherwise fills whatever the header, the
@@ -170,6 +172,13 @@ class LayerState:
     # Set once the image is aligned to another by landmarks; it is then drawn
     # through the alignment and its own placement above is ignored.
     align: Optional[Alignment] = None
+
+
+def align_dependents(layers: Dict[str, "LayerState"], key: str) -> List[str]:
+    """Names of the overlays aligned to layer `key`. Such a layer cannot itself
+    be aligned: that would make a chain, and aligning it would move them."""
+    return [lay.name for lay in layers.values()
+            if lay.align is not None and lay.align.reference_key == key]
 
 
 def _display_pixels(image) -> np.ndarray:
@@ -1907,8 +1916,7 @@ class FlakeCutterApp:
         self.btn_add_image = ttk.Button(self.layer_panel, text="Add an image…", command=self._upload_image)
         self.btn_align = ttk.Button(self.layer_panel, text="Align to microscope image…",
                                     command=self._open_align_window, state="disabled")
-        ToolTip(self.btn_align, "Line the selected image up with a microscope image (or "
-                                "another image) by clicking the same features in both.")
+        self._align_tip = ToolTip(self.btn_align, ALIGN_TIP)
         self.btn_get_image = ttk.Button(self.layer_panel, text="Get microscope image", command=self._fetch_software_image)
         self.btn_save_view = ttk.Button(self.layer_panel, text="Save this view…", command=self._on_save_view)
         self.btn_add_image.grid(row=8, column=0, columnspan=3, sticky="ew")
@@ -2173,11 +2181,23 @@ class FlakeCutterApp:
         layer = self.layers.get(key) if key else None
         return (layer is not None and layer.is_image
                 and not key.startswith("microscope_")
+                and not align_dependents(self.layers, key)
                 and bool(self._align_references(key)))
 
+    def _align_blocked_note(self, key: str) -> str:
+        deps = align_dependents(self.layers, key)
+        if not deps:
+            return ""
+        names = ", ".join(deps)
+        return (f"{self.layers[key].name} is the reference for {names}; "
+                f"reset {names} first to align this image.")
+
     def _refresh_align_button(self):
-        self.btn_align.configure(
-            state="normal" if self._can_align(self._selected_layer_key()) else "disabled")
+        key = self._selected_layer_key()
+        self.btn_align.configure(state="normal" if self._can_align(key) else "disabled")
+        # Say why when the selected image is disabled only because others depend on it.
+        note = self._align_blocked_note(key) if key in self.layers else ""
+        self._align_tip.text = note or ALIGN_TIP
 
     def _image_view(self, layer: LayerState) -> ImageView:
         return ImageView(layer.key, layer.name, layer.img_data, layer.img_w, layer.img_h,
@@ -2200,6 +2220,13 @@ class FlakeCutterApp:
         layer = self.layers.get(key)
         ref = self.layers.get(alignment.reference_key)
         if layer is None or ref is None:
+            return
+        # No chains: the window is modal, so this should not happen, but never
+        # align to an aligned image or align an image others depend on.
+        if ref.align is not None or align_dependents(self.layers, key):
+            self._set_status(f"Did not align {layer.name}: "
+                             + (f"{ref.name} is itself aligned." if ref.align is not None
+                                else self._align_blocked_note(key)))
             return
         layer.align = alignment
         self.layer_order.remove(key)

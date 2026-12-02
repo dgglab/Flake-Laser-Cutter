@@ -169,10 +169,12 @@ hiding keeps the layout stable)*.
 ### Validation (raised as `ValueError` from the planner, so any caller gets it)
 
 - `isolation_width_um` must be ≥ the spot size (one ring minimum).
-- `0 ≤ drift_allowance_um ≤ isolation_width_um − beam_size/2`. This keeps the
-  fill's centreline at least `c` from the kept shape: it needs
-  `(n−1)·s + r ≥ d`, and the ring count guarantees `(n−1)·s + r ≥ width − r`.
-  At the defaults the limit is 1.67 µm.
+- `0 ≤ drift_allowance_um ≤ isolation_width_um − beam_size/2 − m`. This keeps
+  the fill's centreline at least `c` from the kept shape: it needs
+  `(n−1)·s + r ≥ d + m`, and the ring count guarantees `(n−1)·s + r ≥ width − r`.
+  At the defaults the limit is 1.54 µm. Error: "Drift allowance must be between
+  0 and {limit} µm (isolation width minus half the spot size and the fill row
+  margin)."
 - No kept shape drawn → error: "Isolate first needs an area to keep."
 
 ### Warnings (in `PlanResult.warnings`, shown in the status bar as now)

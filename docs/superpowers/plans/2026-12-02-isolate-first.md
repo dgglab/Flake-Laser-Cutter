@@ -16,10 +16,10 @@
 - Symbols: `c` = clearance (beam radius + margin), `r` = beam radius, `s` = beam_size − overlap, `e` = `drift_allowance_um`.
 - Ring count: `n = max(1, ceil((isolation_width_um − beam_size) / s) + 1)`. Compute the ceil with a `1e-9` slack so an exact multiple does not round up.
 - Ring k is `_offset_paths(geom.safe_poly, c + k·s, legal_clip, beam_size)`, for k = 0 … n−1.
-- Band outer footprint edge: `B = c + (n−1)·s + r`. The fill region is cut back from the kept shape by `B − e` (not `B − e + r`).
+- Band outer footprint edge: `B = c + (n−1)·s + r`. The fill region is cut back from the kept shape by `B − e − m`, with row margin `m = max(0, s − r)` (ruling R5; not `B − e + r`).
 - Each band edge `Vi → Vi+1` is scanned from `Vi − e·u` to `Vi+1 + e·u`, clipped to `legal_clip`, keeping the piece that contains the original edge.
 - With `isolate_first`, `safe_layers_inner`, `safe_edge_gap_um` and `zigzag_safe_edge` are ignored.
-- Validation (`ValueError`): no kept shape → `"Isolate first needs an area to keep."`; `isolation_width_um < beam_size` → `f"Isolation width must be at least the spot size ({beam_size:.3g} µm)."`; drift allowance not in `[0, isolation_width_um − beam_size/2]` → `f"Drift allowance must be between 0 and {limit:.3g} µm (isolation width minus half the spot size)."`
+- Validation (`ValueError`): no kept shape → `"Isolate first needs an area to keep."`; `isolation_width_um < beam_size` → `f"Isolation width must be at least the spot size ({beam_size:.3g} µm)."`; drift allowance not in `[0, isolation_width_um − beam_size/2 − m]` → `f"Drift allowance must be between 0 and {limit:.3g} µm (isolation width minus half the spot size and the fill row margin)."`
 - Warnings (exact copy): ring 0 not closed around every kept polygon → `"The area to keep touches the edge of the area to remove, so it cannot be fully isolated: the isolation band is open there."`; some ring k ≥ 1 is clipped open or missing → `f"The isolation band is thinner than asked in places: only {m} of {n} rings close all the way round."` (m = number of rings whose every path is closed). A ring counts as closed when it is non-empty and every path in it has `_dist(p[0], p[-1]) < 1e-12`. Clipping is the only thing that opens one.
 - `_assert_ops_legal(ops, geom, allow_safe, allow_remove)` must still run on every plan; when `isolate_first` is on, `allow_safe = c`.
 - Band ops use the existing `PassType.OUTLINE` with `cut_type = SAFE`. No new PassType.

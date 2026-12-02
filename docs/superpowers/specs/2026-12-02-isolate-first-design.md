@@ -64,7 +64,7 @@ possible, and only then clear the excess material.
 | --- | --- | --- | --- |
 | `isolate_first` | switch (like `zigzag_safe_edge`) | off | Cut the isolation band before anything else. |
 | `isolation_width_um` | parameter | 2.0 | Width of material the band ablates, measured outward from the inner edge of ring 0's footprint. |
-| `drift_allowance_um` | parameter | 1.0 | How far the fill's footprint overlaps into the band, so drift up to this much leaves no gap. |
+| `drift_allowance_um` | parameter | 1.0 | How much stage drift the band tolerates. Two uses: how far the fill's footprint overlaps into the band, and how far each band line overshoots its corners (below). |
 
 The 1 µm default comes from the README's "expect roughly 1 µm of offset".
 
@@ -89,11 +89,57 @@ Let `c` = clearance (beam radius + margin), `r` = beam radius,
   `B − drift_allowance_um + r` instead of the current `c + inner_setback`.
   Its footprint therefore overlaps the band by `drift_allowance_um`.
 
+### Corner overshoot (no gaps where line scans meet)
+
+Each straight edge of a ring is one line scan. Without overshoot, consecutive
+scans only touch end to end at the ring's corner, and their two end caps
+(0.66 µm discs) stop overlapping if the stage drifts about 0.66 µm between
+them. The weakest point is the ring's closing join, which is cut 40–60 s after
+the ring's first scan. A second unknown is whether a WITec line scan burns all
+the way to its endpoints; `speed_analysis/README.md` notes that the beam's
+motion within a scan was never measured.
+
+So every band line is extended past both of its corners by
+`e = drift_allowance_um`, and neighbouring lines cross at each corner instead
+of touching:
+
+- For ring edge `Vi → Vi+1` with unit direction `u`, the scan runs from
+  `Vi − e·u` to `Vi+1 + e·u`.
+- The extended segment is clipped to the same region the ring is clipped to
+  (`legal_clip`). The piece containing the original edge is kept. This trims the
+  overshoot to zero wherever it would come too close to the kept shape, which
+  happens at **concave** corners of the kept shape: there the extended line
+  heads toward the kept shape's other edge. At **convex** corners the extension
+  moves away from the kept shape and is kept whole. The clip also stops the
+  outermost ring's overshoot from leaving the remove region.
+- For a ring that came back as an open polyline (clipped where the kept shape
+  meets the remove outline), interior corners get overshoot as above. The two
+  free ends are only extended as far as the clip allows.
+- Consecutive scans no longer share an endpoint, so a laser-off `TRAVEL`/`FAST`
+  move goes from one scan's overshoot end to the next scan's overshoot start.
+  Each scan is a `SAFE` op whose start is the preceding waypoint, which is how
+  `hardware.cut` builds a line scan. A redundant `SetVideo` before that travel
+  costs under 0.1 s (`speed_analysis/README.md`).
+- With overshoot on every corner, the closing join is covered like any other.
+  Ring start positions stay as `_order_paths` chooses them.
+
+What it buys: at a convex corner, the join tolerates roughly an extra `e` of
+drift on top of the 0.66 µm it has today (exactly `e` more at 90°, less at
+shallower turns). It no longer matters whether the burn reaches a scan's exact
+endpoint.
+
+Known limits, accepted:
+- **Concave corners** get no overshoot, so their joins keep today's ~0.66 µm
+  tolerance.
+- **Nearly straight corners** (an outline clicked as many short steps) gain
+  little, because nearly parallel lines barely cross.
+
 ### Order of the plan when `isolate_first` is on
 
-1. Band rings, innermost (ring 0) first, working outward. Rings within one layer
-   are ordered for short travel as now (`_order_paths`). Ring 0 is the first
-   laser-on op of the plan.
+1. Band rings, innermost (ring 0) first, working outward, each cut as
+   overshooting line scans (above). Rings within one layer are ordered for short
+   travel as now (`_order_paths`), before the overshoot is applied. Ring 0's
+   first scan is the first laser-on op of the plan.
 2. Outer (remove-edge) line-scan layers, if `safe_layers_outer` ≠ 0, as now.
 3. Raster fill, as now, over the reduced region.
 
@@ -120,8 +166,9 @@ hiding keeps the layout stable)*.
 ### Legality
 
 `_assert_ops_legal` keeps its current `allow_safe = c`. The band rings sit at
-`c + k·s ≥ c` and the fill sits further out than that, so the existing check
-covers the new path unchanged.
+`c + k·s ≥ c`, their overshoots are clipped to the legal region, and the fill
+sits further out than ring 0. The existing check therefore covers the new path
+unchanged, and still raises if an overshoot were ever mis-clipped.
 
 ### GUI
 
@@ -134,8 +181,21 @@ next to `zigzag_safe_edge` (`gui_app.py:742`, `:767`, `:2448`).
 
 ### Cost
 
-One line scan (~9.6 s including setup) per kept-shape edge per ring. A
-six-edged domain with the default 4 rings adds 24 scans, about 4 minutes.
+One line scan (~9.6 s including setup) per kept-shape edge per ring, plus one
+~0.15 s laser-off move between scans for the overshoot. Overshoot barely
+lengthens a scan: about 0.01 s per extra µm. A six-edged domain with the default
+4 rings adds 24 scans, about 4 minutes.
+
+### Between rings
+
+Neighbouring rings overlap by `beam_size − s` (0.2 µm at the defaults) along
+straight edges. At a convex corner their spacing stretches by `1/sin(α)`, where
+α is half the corner angle. Uncut material appears only when
+`(s − r)/sin α > r`, i.e. corners sharper than about 46° at the defaults.
+Measured with the planner's own offsets for a square, a hexagon, a 60° triangle
+and a kite with a 45° tip, the only uncut material is a ~20 nm sliver at the
+kite's tip, enclosed between two cut rings. That is not a bridge, so nothing is
+added for it.
 
 ## Left to the builder
 
@@ -144,6 +204,9 @@ six-edged domain with the default 4 rings adds 24 scans, about 4 minutes.
 - Test layout. The repo has no tests yet. Add pytest tests for the planner only
   (no GUI, no hardware), run with `uv run --with pytest pytest`, covering:
   ring 0 being the first laser-on op; the ring count; the fill-to-band overlap
-  equalling the drift allowance; the validation errors; the touching-edge
-  warning; and the legality check passing.
+  equalling the drift allowance; overshoot of exactly `e` past each convex
+  corner (square, hexagon); zero overshoot at concave corners (an L-shaped kept
+  area); the laser-off move between consecutive scans; adjacent scans crossing
+  at convex corners; the validation errors; the touching-edge warning; and the
+  legality check passing.
 - README: a short paragraph under "Four ways to define a cut → Free shape".

@@ -86,8 +86,16 @@ Let `c` = clearance (beam radius + margin), `r` = beam radius,
   exactly as inner safe layer k is today (`_offset_paths(geom.safe_poly, c + k·s, legal_clip, beam_size)`).
 - **Band outer footprint edge:** `B = c + (n−1)·s + r` from the kept shape.
 - **Fill:** its region is cut back from the kept shape by
-  `B − drift_allowance_um + r` instead of the current `c + inner_setback`.
-  Its footprint therefore overlaps the band by `drift_allowance_um`.
+  `B − drift_allowance_um` instead of the current `c + inner_setback`. That is
+  one beam radius further in than a plain `drift_allowance_um` overlap needs.
+  The extra `r` makes up for the raster's ragged inner edge: along a slanted
+  edge the fill lines end on the boundary only at each scan line, and
+  `_emit_fill` pulls run ends back by up to `r` where rows join, so the
+  footprint scallops inward between lines.
+  Measured on a pentagon (10 µm kept, defaults): cut back by `B − d + r`, the
+  worst-case overlap was only 0.73 µm for d = 1 µm; cut back by `B − d`, it is
+  1.07 µm. The fill's closest burn is then `c + (n−1)·s − d` from the kept
+  shape (0.71 µm at the defaults), still outside the clearance.
 
 ### Corner overshoot (no gaps where line scans meet)
 
@@ -151,8 +159,10 @@ hiding keeps the layout stable)*.
 ### Validation (raised as `ValueError` from the planner, so any caller gets it)
 
 - `isolation_width_um` must be ≥ the spot size (one ring minimum).
-- `0 ≤ drift_allowance_um < isolation_width_um`. Otherwise the fill footprint
-  would reach the kept shape's clearance line.
+- `0 ≤ drift_allowance_um ≤ isolation_width_um − beam_size/2`. This keeps the
+  fill's centreline at least `c` from the kept shape: it needs
+  `(n−1)·s + r ≥ d`, and the ring count guarantees `(n−1)·s + r ≥ width − r`.
+  At the defaults the limit is 1.67 µm.
 - No kept shape drawn → error: "Isolate first needs an area to keep."
 
 ### Warnings (in `PlanResult.warnings`, shown in the status bar as now)
@@ -203,8 +213,10 @@ added for it.
   preview colour, or reuse `OUTLINE`.
 - Test layout. The repo has no tests yet. Add pytest tests for the planner only
   (no GUI, no hardware), run with `uv run --with pytest pytest`, covering:
-  ring 0 being the first laser-on op; the ring count; the fill-to-band overlap
-  equalling the drift allowance; overshoot of exactly `e` past each convex
+  ring 0 being the first laser-on op; the ring count; the worst-case fill-to-band overlap
+  being at least the drift allowance, measured as the deepest offset of the
+  band's outer edge that the fill footprint still covers all the way round
+  (pentagon and hexagon, 10 µm, defaults); overshoot of exactly `e` past each convex
   corner (square, hexagon); zero overshoot at concave corners (an L-shaped kept
   area); the laser-off move between consecutive scans; adjacent scans crossing
   at convex corners; the validation errors; the touching-edge warning; and the

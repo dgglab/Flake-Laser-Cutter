@@ -137,3 +137,73 @@ def test_thin_room_warns(PARAMS):
     keep = [(-28.6, -5), (28.6, -5), (28.6, 5), (-28.6, 5)]
     plan = build_plan_free(PARAMS, keep, big_square(), isolate_first=True)
     assert any("thinner than asked" in w for w in plan.warnings)
+
+
+# ---- Task 3: fill cut back to the band -------------------------------------
+
+from shapely.ops import unary_union
+
+
+def laser_on_segments(plan):
+    wps = plan.waypoints
+    return [((tuple(wps[i - 1][:2]), tuple(wps[i][:2])), wps[i][3])
+            for i in range(1, len(wps)) if wps[i][2]]
+
+
+def fast_laser_on(plan):
+    return [seg for seg, kind in laser_on_segments(plan) if kind == "fast"]
+
+
+def phase(entry, keep, B=0.33 + 3 * 0.46 + 0.33):
+    seg, kind = entry
+    if kind != "safe":
+        return "fill"
+    mid = LineString(seg).interpolate(0.5, normalized=True)
+    return "band" if mid.distance(Polygon(keep)) <= B else "outer"
+
+
+def worst_overlap(plan, keep, B, r=0.33):
+    footprint = unary_union([LineString(s).buffer(r) for s in fast_laser_on(plan)]).buffer(1e-6)
+    t, best = 0.0, None
+    for i in range(0, 400):
+        t = i * 0.01
+        ring = Polygon(keep).buffer(B - t, join_style=2, mitre_limit=10).exterior
+        if not footprint.covers(ring):
+            break
+        best = t
+    return best if best is not None else -1.0
+
+
+@pytest.mark.parametrize("sides", [5, 6])
+def test_fill_overlaps_band_by_at_least_drift(PARAMS, sides):
+    keep = regular_polygon(sides, 5)
+    plan = build_plan_free(PARAMS, keep, big_square(15), isolate_first=True)
+    B = 0.33 + 3 * 0.46 + 0.33
+    assert worst_overlap(plan, keep, B) >= 1.0
+
+
+def test_fill_stays_outside_band_core(PARAMS):
+    keep = regular_polygon(5, 5)
+    plan = build_plan_free(PARAMS, keep, big_square(15), isolate_first=True)
+    assert min(LineString(seg).distance(Polygon(keep)) for seg in fast_laser_on(plan)) >= 1.04 - 1e-6
+
+
+def test_order_band_then_outer_scans_then_fill(PARAMS):
+    p = dict(PARAMS, safe_layers_outer=1)
+    plan = build_plan_free(p, square(10), big_square(15), isolate_first=True)
+    kinds = [phase(e, square(10)) for e in laser_on_segments(plan)]
+    assert kinds == sorted(kinds, key=["band", "outer", "fill"].index)
+
+
+def test_inner_settings_are_ignored(PARAMS):
+    plain = build_plan_free(PARAMS, square(10), big_square(), isolate_first=True)
+    noisy = build_plan_free(dict(PARAMS, safe_layers_inner=3, safe_edge_gap_um=0.5),
+                            square(10), big_square(), zigzag_safe_edge=True, isolate_first=True)
+    assert noisy.waypoints == plain.waypoints
+
+
+def test_negative_gap_is_ignored_with_isolate_first(PARAMS):
+    plain = build_plan_free(PARAMS, square(10), big_square(), isolate_first=True)
+    odd = build_plan_free(dict(PARAMS, safe_edge_gap_um=-0.2, safe_layers_inner=-1),
+                          square(10), big_square(), isolate_first=True)
+    assert odd.waypoints == plain.waypoints

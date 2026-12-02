@@ -785,6 +785,7 @@ def build_plan_free(
         raise ValueError("Overlap must be smaller than the spot size.")
     outer_layers = int(params["safe_layers_outer"])
     inner_layers = int(params["safe_layers_inner"])
+    safe_edge_gap = params["safe_edge_gap_um"]
 
     geom = prepare_free_geometry(safe_poly_pts, remove_poly_pts,
                                  beam_size, params["beam_margin_um"])
@@ -805,6 +806,8 @@ def build_plan_free(
             raise ValueError(
                 f"Drift allowance must be between 0 and {drift_limit:.3g} µm "
                 "(isolation width minus half the spot size).")
+        # The band replaces what these settings were for, so they must not act.
+        inner_layers, safe_edge_gap, zigzag_safe_edge = 0, 0.0, False
 
     ops: List[SegmentOp] = []
     cursor: Optional[Point] = None
@@ -815,12 +818,19 @@ def build_plan_free(
     # Only layers on the fill's own side push it back; a mirrored one sits past
     # the edge and leaves the fill where it was.
     outer_setback = max(outer_layers, 0) * spacing
-    inner_setback = max(inner_layers, 0) * spacing + params["safe_edge_gap_um"]
+    inner_setback = max(inner_layers, 0) * spacing + safe_edge_gap
     # Built from the two edges separately rather than by cutting into `legal`,
     # because safe_edge_gap_um is allowed to be negative: the fill then comes
     # closer to the shape being kept than the clearance, which is how you cut
     # into it. For a gap of zero or more this is exactly `legal` cut back.
     safe_clearance = geom.clearance + inner_setback
+    if isolate_first:
+        # The fill stops partway into the band (outer edge B), so the beam
+        # footprints overlap by the drift allowance e: cut back by B - e.
+        e = params["drift_allowance_um"]
+        n_rings = isolation_ring_count(iso_width, beam_size, spacing)
+        band_edge = geom.clearance + (n_rings - 1) * spacing + r
+        safe_clearance = band_edge - e
 
     # A mirrored layer is the user asking to cut that far past an edge, which is
     # what a negative clearance means to the legality check.
@@ -850,8 +860,6 @@ def build_plan_free(
     if isolate_first:
         # The band replaces the inner layers: it is cut first so the kept flake
         # is detached before anything else is touched.
-        n_rings = isolation_ring_count(iso_width, beam_size, spacing)
-        e = params["drift_allowance_um"]
         closed = []
         for k in range(n_rings):
             paths = _offset_paths(geom.safe_poly, geom.clearance + k * spacing,

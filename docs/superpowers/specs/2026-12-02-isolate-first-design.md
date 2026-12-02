@@ -170,8 +170,12 @@ hiding keeps the layout stable)*.
 - If ring 0 does not come back as closed rings around every kept polygon (it was
   clipped because the kept shape touches or crosses the remove outline), warn
   that the domain cannot be fully isolated.
-- If a deeper ring comes back empty before `n` (the band is wider than the room
-  available), warn that the band is thinner than asked.
+- If a deeper ring is clipped open or comes back empty (the band is wider than
+  the room available), warn that the band is thinner than asked in places.
+  A ring is clipped rather than emptied when it only runs out of room along part
+  of its length, so "closed" (every path a closed ring) is the test, not
+  "non-empty". It is also not "one ring per kept polygon": two kept triangles
+  touching at a point share one band ring.
 
 ### Legality
 

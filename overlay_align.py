@@ -59,42 +59,55 @@ class PairEditor:
 
     def __init__(self, pairs=None):
         self.pairs: List[List[Optional[Point]]] = [list(p) for p in (pairs or [])]
+        # Index of the pair the latest click started, while it is incomplete.
+        # Only its unpaired point is moved by a repeat click on the same side,
+        # so points kept from an earlier reference are never overwritten.
+        self._pending: Optional[int] = None
 
     @staticmethod
     def _pt(pt) -> Point:
         return (float(pt[0]), float(pt[1]))
 
     def click(self, side: int, pt) -> int:
-        """Fill the oldest pair missing ``side``; else move the unpaired point
-        already on ``side`` (the newest, if several); else start a new pair."""
+        """Fill the oldest pair missing ``side``; else, if the pair the latest
+        click started holds an unpaired point on ``side``, move it; else start
+        a new pair."""
         pt = self._pt(pt)
         other = 1 - side
         for i, pair in enumerate(self.pairs):
             if pair[side] is None and pair[other] is not None:
                 pair[side] = pt
+                if i == self._pending:
+                    self._pending = None
                 return i
-        for i in range(len(self.pairs) - 1, -1, -1):
-            pair = self.pairs[i]
-            if pair[side] is not None and pair[other] is None:
-                pair[side] = pt
-                return i
+        i = self._pending
+        if i is not None and self.pairs[i][side] is not None and self.pairs[i][other] is None:
+            self.pairs[i][side] = pt
+            return i
         self.pairs.append([None, None])
         self.pairs[-1][side] = pt
-        return len(self.pairs) - 1
+        self._pending = len(self.pairs) - 1
+        return self._pending
 
     def move(self, index: int, side: int, pt) -> None:
         self.pairs[index][side] = self._pt(pt)
 
     def remove(self, index: int) -> None:
         del self.pairs[index]
+        if self._pending == index:
+            self._pending = None
+        elif self._pending is not None and self._pending > index:
+            self._pending -= 1
 
     def clear(self) -> None:
         self.pairs = []
+        self._pending = None
 
     def clear_side(self, side: int) -> None:
         for pair in self.pairs:
             pair[side] = None
         self.pairs = [p for p in self.pairs if p[0] is not None or p[1] is not None]
+        self._pending = None
 
     def nearest(self, side: int, pt, tol: float) -> Optional[int]:
         best, best_d = None, tol
@@ -321,7 +334,7 @@ class AlignWindow:
         images.pack(fill="both", expand=True, padx=8, pady=(8, 4))
         images.columnconfigure(0, weight=1, uniform="panel")
         images.columnconfigure(1, weight=1, uniform="panel")
-        images.rowconfigure(1, weight=1)
+        images.rowconfigure(2, weight=1)
 
         left_head = ttk.Frame(images)
         left_head.grid(row=0, column=0, sticky="ew", padx=(0, 4))
@@ -338,16 +351,17 @@ class AlignWindow:
         self.panels = []
         for side in (0, 1):
             holder = ttk.Frame(images, relief="solid", borderwidth=1)
-            holder.grid(row=1, column=side, sticky="nsew",
+            holder.grid(row=2, column=side, sticky="nsew",
                         padx=(0, 4) if side == 0 else (4, 0))
             self.panels.append(_Panel(self, holder, side))
         ttk.Button(left_head, text="Fit", command=self.panels[0].fit_view).pack(side="right")
         ttk.Button(right_head, text="Fit", command=self.panels[1].fit_view).pack(side="right")
         self.ref_note = ttk.Label(images, foreground=NOTE_COLOUR, wraplength=420,
                                   text=NOT_MICROSCOPE_NOTE)
-        self.ref_note.grid(row=2, column=1, sticky="w", padx=(4, 0))
+        # Grey note directly under the reference drop-down.
+        self.ref_note.grid(row=1, column=1, sticky="w", padx=(4, 0), pady=(2, 2))
         ttk.Label(images, foreground=NOTE_COLOUR, text=HELP_TEXT).grid(
-            row=2, column=0, sticky="w")
+            row=3, column=0, columnspan=2, sticky="w")
 
         bottom = ttk.Frame(top)
         bottom.pack(fill="x", padx=8, pady=(4, 8))

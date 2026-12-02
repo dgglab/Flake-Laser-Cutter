@@ -73,6 +73,38 @@ def test_clear_side_keeps_overlay_points():
     assert ed.click(1, (7.0, 7.0)) == 0
 
 
+def test_overlay_click_after_clear_side_appends_new_pair():
+    ed = PairEditor()
+    for p in [(0.0, 0.0), (1.0, 0.0)]:
+        ed.click(0, p)
+        ed.click(1, (p[0] + 10, p[1]))
+    ed.clear_side(1)
+    assert ed.click(0, (5.0, 5.0)) == 2
+    assert ed.pairs == [[(0.0, 0.0), None], [(1.0, 0.0), None], [(5.0, 5.0), None]]
+    # A second overlay click moves that fresh point, not a kept one.
+    assert ed.click(0, (6.0, 6.0)) == 2
+    assert ed.pairs[:2] == [[(0.0, 0.0), None], [(1.0, 0.0), None]]
+    # Reference clicks still fill the oldest pair missing a reference point.
+    assert ed.click(1, (9.0, 9.0)) == 0
+
+
+def test_overlay_click_after_orphaned_alignment_appends_new_pair():
+    a = Alignment(None, "similarity", [(0.0, 0.0), (1.0, 0.0)], [], np.eye(3), 0.1)
+    ed = PairEditor.from_alignment(a)
+    assert ed.click(0, (5.0, 5.0)) == 2
+    assert ed.pairs == [[(0.0, 0.0), None], [(1.0, 0.0), None], [(5.0, 5.0), None]]
+
+
+def test_pending_point_still_moves_after_removing_earlier_pair():
+    ed = PairEditor()
+    ed.click(0, (0.0, 0.0))
+    ed.click(1, (10.0, 10.0))
+    assert ed.click(0, (5.0, 5.0)) == 1
+    ed.remove(0)
+    assert ed.click(0, (6.0, 6.0)) == 0
+    assert ed.pairs == [[(6.0, 6.0), None]]
+
+
 def test_move_nearest_clear():
     ed = PairEditor()
     ed.click(0, (0.0, 0.0))
@@ -197,6 +229,30 @@ def test_reference_click_is_stored_in_reference_local_frame():
         (o, r), = win.editor.pairs
         np.testing.assert_allclose(o, (5.0, 6.0), atol=0.2)
         np.testing.assert_allclose(r, (4.0, -3.0), atol=0.2)
+        win.cancel()
+    finally:
+        root.destroy()
+
+
+def test_non_microscope_note_sits_under_reference_dropdown():
+    root = _tk_root()
+    try:
+        overlay = _view("ov", "Image 2", 64, 48, np.eye(3), False, 1)
+        ref_a = _view("a", "Microscope image 1", 80, 60, np.eye(3), True, 2)
+        ref_b = _view("b", "Image 3", 80, 60, np.eye(3), False, 3)
+        win = open_align_window(root, overlay, [ref_b, ref_a], None, lambda a: None)
+        assert win.ref_note.cget("text") == (
+            "This image is not tied to stage positions, so the overlay will only "
+            "be as accurate as its own placement.")
+        info = win.ref_note.grid_info()
+        head = win.ref_combo.master.grid_info()
+        assert int(info["column"]) == int(head["column"])
+        assert int(info["row"]) == int(head["row"]) + 1
+        panel_row = int(win.panels[1].canvas.get_tk_widget().master.grid_info()["row"])
+        assert int(info["row"]) < panel_row
+        win.ref_combo.current(1)
+        win._on_reference_change()
+        assert win.ref_note.grid_info() == {}
         win.cancel()
     finally:
         root.destroy()
